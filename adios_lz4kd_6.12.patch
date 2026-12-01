@@ -1,0 +1,5909 @@
+diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
+index 27f11320b8d1..dcbcf7c8a3b2 100644
+--- a/block/Kconfig.iosched
++++ b/block/Kconfig.iosched
+@@ -16,6 +16,20 @@ config MQ_IOSCHED_KYBER
+ 	  synchronous writes, it will self-tune queue depths to achieve that
+ 	  goal.
+ 
++config MQ_IOSCHED_ADIOS
++	tristate "Adaptive Deadline I/O scheduler"
++	default y
++	help
++	  The Adaptive Deadline I/O Scheduler (ADIOS) is a multi-queue I/O
++	  scheduler with learning-based adaptive latency control.
++
++config MQ_IOSCHED_DEFAULT_ADIOS
++	bool "Enable ADIOS I/O scheduler as default MQ I/O scheduler"
++	depends on MQ_IOSCHED_ADIOS=y
++	default y
++	help
++	  Enable the ADIOS I/O scheduler as the default scheduler for MQ I/O.
++
+ config IOSCHED_BFQ
+ 	tristate "BFQ I/O scheduler"
+ 	select BLK_ICQ
+diff --git a/block/Makefile b/block/Makefile
+index ddfd21c1a9ff..ebe14e94d123 100644
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_BLK_CGROUP_IOLATENCY)	+= blk-iolatency.o
+ obj-$(CONFIG_BLK_CGROUP_IOCOST)	+= blk-iocost.o
+ obj-$(CONFIG_MQ_IOSCHED_DEADLINE)	+= mq-deadline.o
+ obj-$(CONFIG_MQ_IOSCHED_KYBER)	+= kyber-iosched.o
++obj-$(CONFIG_MQ_IOSCHED_ADIOS)	+= adios.o
+ bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
+ obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
+ 
+@@ -38,3 +39,10 @@ obj-$(CONFIG_BLK_INLINE_ENCRYPTION)	+= blk-crypto.o blk-crypto-profile.o \
+ 					   blk-crypto-sysfs.o
+ obj-$(CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK)	+= blk-crypto-fallback.o
+ obj-$(CONFIG_BLOCK_HOLDER_DEPRECATED)	+= holder.o
++
++all:
++	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules
++
++clean:
++	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) clean
++
+diff --git a/block/adios.c b/block/adios.c
+new file mode 100644
+index 000000000000..853194d4ac01
+--- /dev/null
++++ b/block/adios.c
+@@ -0,0 +1,1991 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adaptive Deadline I/O Scheduler (ADIOS)
++ * Copyright (C) 2025 Masahito Suzuki
++ */
++#include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/compiler.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/math.h>
++#include <linux/module.h>
++#include <linux/rbtree.h>
++#include <linux/sbitmap.h>
++#include <linux/mempool.h>
++#include <linux/slab.h>
++#include <linux/timekeeping.h>
++#include <linux/percpu.h>
++#include <linux/string.h>
++#include <linux/list_sort.h>
++#include <linux/rcupdate.h>
++
++#include "elevator.h"
++#include "blk.h"
++#include "blk-mq.h"
++#include "blk-mq-sched.h"
++
++#define ADIOS_VERSION "3.3.0"
++
++/* Request Types:
++ *
++ * Tier 0 (Highest Priority): Emergency & System Integrity Requests
++ * -----------------------------------------------------------------
++ * - Target: Requests with the BLK_MQ_INSERT_AT_HEAD flag.
++ * - Purpose: For critical, non-negotiable operations such as device error
++ *   recovery or flush sequences that must bypass all other scheduling logic.
++ * - Implementation: Placed in a dedicated, high-priority FIFO queue
++ *   (`prio_queue[0]`) for immediate dispatch.
++ *
++ * Tier 1 (Medium Priority): Application Responsiveness
++ * ----------------------------------------------------
++ * - Target: Normal synchronous requests (e.g., from standard file reads).
++ * - Purpose: To ensure correct application behavior for operations that
++ *   depend on sequential I/O completion (e.g., file system mounts) and to
++ *   provide low latency for interactive applications.
++ * - Implementation: The deadline for these requests is set to their start
++ *   time (`rq->start_time_ns`). This effectively enforces FIFO-like behavior
++ *   within the deadline-sorted red-black tree, preventing out-of-order
++ *   execution of dependent synchronous operations.
++ *
++ * Tier 2 (Normal Priority): Background Throughput
++ * -----------------------------------------------
++ * - Target: Asynchronous requests.
++ * - Purpose: To maximize disk throughput for background tasks where latency
++ *   is not critical.
++ * - Implementation: These are the only requests where ADIOS's adaptive
++ *   latency prediction model is used. A dynamic deadline is calculated based
++ *   on the predicted I/O latency, allowing for aggressive reordering to
++ *   optimize I/O efficiency.
++ *
++ * I/O barrier guarantees (REQ_PREFLUSH / REQ_FUA) are provided entirely by
++ * the block layer's flush state machine (block/blk-flush.c), which is the
++ * mechanism that replaced whole-queue barriers upstream in 2.6.37. No
++ * queue-wide barrier is implemented or needed here:
++ * - blk_insert_flush() always strips REQ_PREFLUSH (and REQ_FUA unless the
++ *   device supports it in hardware) before any request ever reaches this
++ *   elevator's ->insert_requests(), and always sets REQ_SYNC on it, so such
++ *   a request lands in Tier 1 (immediate deadline) like any other
++ *   synchronous request -- never delayed behind Tier 2 reordering.
++ * - The data portion of a request that needed an actual PREFLUSH is
++ *   resubmitted via BLK_MQ_INSERT_AT_HEAD once the flush completes, which
++ *   lands in Tier 0 here, ahead of everything else.
++ * - REQ_PREFLUSH/REQ_FUA and RQF_FLUSH_SEQ requests are already excluded
++ *   from bio/request merging by the generic block layer (rq_mergeable(),
++ *   blk_rq_merge_ok()) before this elevator's merge callbacks ever run.
++ * - The synthesized pure REQ_OP_FLUSH command itself always bypasses this
++ *   elevator entirely (blk_mq_insert_request() routes it straight to
++ *   hctx->dispatch), so it never needs to be recognized or handled here.
++ *
++ * Dispatch Logic:
++ * The scheduler always dispatches requests in strict priority order:
++ * 1. prio_queue[0] (Tier 0)
++ * 2. The deadline-sorted batch queue (which naturally prioritizes Tier 1
++ *    over Tier 2 due to their calculated deadlines).
++ */
++
++// Global variable to control the latency
++static u64 default_global_latency_window            = 16000000ULL;
++static u64 default_global_latency_window_rotational = 22000000ULL;
++// Ratio below which batch queues should be refilled
++static u8  default_bq_refill_below_ratio = 20;
++// Maximum latency sample to input
++static u64 default_lat_model_latency_limit = 500 * NSEC_PER_MSEC;
++// Batch ordering strategy
++static u64 default_batch_order = 0;
++
++/* Compliance Flags:
++ * 0x1: Async requests will not be reordered based on the predicted latency
++ */
++enum adios_compliance_flags {
++	ADIOS_CF_FIXORDER  = 1U << 0,
++};
++
++// Flags to control compliance with block layer constraints
++static u64 default_compliance_flags = 0x0;
++
++// Dynamic thresholds for shrinkage
++static u32 default_lm_shrink_at_kreqs  =  5000;
++static u32 default_lm_shrink_at_gbytes =    50;
++static u32 default_lm_shrink_resist    =     2;
++
++enum adios_optype {
++	ADIOS_READ    = 0,
++	ADIOS_WRITE   = 1,
++	ADIOS_DISCARD = 2,
++	ADIOS_OTHER   = 3,
++	ADIOS_OPTYPES = 4,
++};
++
++// Latency targets for each operation type
++static u64 default_latency_target[ADIOS_OPTYPES] = {
++	[ADIOS_READ]    =     2ULL * NSEC_PER_MSEC,
++	[ADIOS_WRITE]   =  2000ULL * NSEC_PER_MSEC,
++	[ADIOS_DISCARD] =  8000ULL * NSEC_PER_MSEC,
++	[ADIOS_OTHER]   =     0ULL * NSEC_PER_MSEC,
++};
++
++// Maximum batch size limits for each operation type
++static u32 default_batch_limit[ADIOS_OPTYPES] = {
++	[ADIOS_READ]    = 36,
++	[ADIOS_WRITE]   = 72,
++	[ADIOS_DISCARD] =  1,
++	[ADIOS_OTHER]   =  1,
++};
++
++enum adios_batch_order {
++	ADIOS_BO_OPTYPE   = 0,
++	ADIOS_BO_ELEVATOR = 1,
++};
++
++// Thresholds for latency model control
++#define LM_BLOCK_SIZE_THRESHOLD 4096
++#define LM_SAMPLES_THRESHOLD    1024
++#define LM_INTERVAL_THRESHOLD   1500
++#define LM_OUTLIER_PERCENTILE     99
++#define LM_LAT_BUCKET_COUNT       64
++
++#define ADIOS_PQ_LEVELS 2
++#define ADIOS_DL_TYPES  2
++#define ADIOS_BQ_PAGES  2
++
++static u32 default_dl_prio[ADIOS_DL_TYPES] = {8, 0};
++
++// Bit flags for the atomic state variable, indicating which queues have requests.
++enum adios_state_flags {
++	ADIOS_STATE_PQ_0      = 1U << 0,
++	ADIOS_STATE_PQ_1      = 1U << 1,
++	ADIOS_STATE_DL_0      = 1U << 2,
++	ADIOS_STATE_DL_1      = 1U << 3,
++	ADIOS_STATE_BQ_PAGE_0 = 1U << 4,
++	ADIOS_STATE_BQ_PAGE_1 = 1U << 5,
++};
++#define ADIOS_STATE_PQ 0
++#define ADIOS_STATE_DL 2
++#define ADIOS_STATE_BQ 4
++
++// Temporal granularity of the deadline tree node (dl_group)
++#define ADIOS_QUANTUM_SHIFT 20
++
++#define ADIOS_MAX_INSERTS_PER_LOCK 72
++#define ADIOS_MAX_DELETES_PER_LOCK 24
++
++// Structure to hold latency bucket data for small requests
++struct latency_bucket_small {
++	u64 weighted_sum_latency;
++	u64 sum_of_weights;
++};
++
++// Structure to hold latency bucket data for large requests
++struct latency_bucket_large {
++	u64 weighted_sum_latency;
++	u64 weighted_sum_block_size;
++	u64 sum_of_weights;
++};
++
++// Structure to hold per-cpu buckets, improving data locality and code clarity.
++struct lm_buckets {
++	struct latency_bucket_small small_bucket[LM_LAT_BUCKET_COUNT];
++	struct latency_bucket_large large_bucket[LM_LAT_BUCKET_COUNT];
++};
++
++// Structure to hold RCU-protected latency model parameters
++struct latency_model_params {
++	u64 base;
++	u64 slope;
++	u64 small_sum_delay;
++	u64 small_count;
++	u64 large_sum_delay;
++	u64 large_sum_bsize;
++	u64 last_update_jiffies;
++	struct rcu_head rcu;
++};
++
++// Structure to hold the latency model context data
++struct latency_model {
++	spinlock_t update_lock;
++	struct latency_model_params __rcu *params;
++
++	// Per-CPU buckets to avoid lock contention on the completion path
++	struct lm_buckets __percpu *pcpu_buckets;
++	// Per-CPU snapshots for delta-based aggregation (accessed under update_lock)
++	struct lm_buckets __percpu *pcpu_snapshot;
++
++	u32 lm_shrink_at_kreqs;
++	u32 lm_shrink_at_gbytes;
++	u8  lm_shrink_resist;
++};
++
++struct adios_pcpu_completion {
++	u64      last_completed_time;
++	sector_t last_completed_pos;
++};
++
++union adios_in_flight_rqs {
++	atomic64_t	atomic;
++	u64			scalar;
++	struct {
++		u64 	count:          16;
++		u64 	total_pred_lat: 48;
++	};
++};
++
++// Adios scheduler data
++struct adios_data {
++	spinlock_t pq_lock;
++	struct list_head prio_queue[2];
++
++	struct rb_root_cached dl_tree[2];
++	spinlock_t lock;
++	s64 dl_bias;
++	s32 dl_prio[2];
++
++	atomic_t state;
++	u8  bq_state[ADIOS_BQ_PAGES];
++
++	bool models_stable;
++
++	u64 global_latency_window;
++	u64 compliance_flags;
++	u64 latency_target[ADIOS_OPTYPES];
++	u32 batch_limit[ADIOS_OPTYPES];
++	u32 batch_actual_max_size[ADIOS_OPTYPES];
++	u32 batch_actual_max_total;
++	u32 async_depth;
++	u32 lat_model_latency_limit;
++	u8  bq_refill_below_ratio;
++	u8  is_rotational;
++	u8  batch_order;
++	u8  elv_direction;
++	sector_t head_pos;
++
++	bool bq_page;
++	struct list_head batch_queue[ADIOS_BQ_PAGES][ADIOS_OPTYPES];
++	u32 batch_count[ADIOS_BQ_PAGES][ADIOS_OPTYPES];
++	u8  bq_batch_order[ADIOS_BQ_PAGES];
++	spinlock_t bq_lock;
++
++	struct lm_buckets *aggr_buckets;
++
++	struct latency_model latency_model[ADIOS_OPTYPES];
++	struct timer_list update_timer;
++
++	union adios_in_flight_rqs in_flight_rqs;
++	atomic64_t total_pred_lat;
++
++	struct adios_pcpu_completion __percpu *pcpu_completion;
++
++	struct kmem_cache *rq_data_cache;
++	mempool_t *rq_data_pool;
++	struct kmem_cache *dl_group_pool;
++
++	struct request_queue *queue;
++};
++
++// List of requests with the same deadline in the deadline-sorted tree
++struct dl_group {
++	struct rb_node node;
++	struct list_head rqs;
++	u64 deadline;
++} __attribute__((aligned(64)));
++
++// Structure to hold scheduler-specific data for each request
++struct adios_rq_data {
++	struct list_head *dl_group;
++	struct list_head dl_node;
++
++	struct request *rq;
++	u64 deadline;
++	u64 pred_lat;
++	u32 block_size;
++	bool managed;
++} __attribute__((aligned(64)));
++
++static const int adios_prio_to_wmult[40] = {
++ /* -20 */     88761,     71755,     56483,     46273,     36291,
++ /* -15 */     29154,     23254,     18705,     14949,     11916,
++ /* -10 */      9548,      7620,      6100,      4904,      3906,
++ /*  -5 */      3121,      2501,      1991,      1586,      1277,
++ /*   0 */      1024,       820,       655,       526,       423,
++ /*   5 */       335,       272,       215,       172,       137,
++ /*  10 */       110,        87,        70,        56,        45,
++ /*  15 */        36,        29,        23,        18,        15,
++};
++
++static inline bool compliant(struct adios_data *ad, u32 flag) {
++	return ad->compliance_flags & flag;
++}
++
++// Count the number of entries in aggregated small buckets
++static u64 lm_count_small_entries(struct latency_bucket_small *buckets) {
++	u64 total_weight = 0;
++	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++)
++		total_weight += buckets[i].sum_of_weights;
++	return total_weight;
++}
++
++// Update the small buckets in the latency model from aggregated data
++static bool lm_update_small_buckets(struct latency_model *model,
++		struct latency_model_params *params,
++		struct latency_bucket_small *buckets,
++		u64 total_weight, bool count_all) {
++	u64 sum_latency = 0;
++	u64 sum_weight = 0;
++	u64 cumulative_weight = 0, threshold_weight = 0;
++	u8  outlier_threshold_bucket = 0;
++	u8  outlier_percentile = LM_OUTLIER_PERCENTILE;
++	u8  reduction;
++
++	if (count_all)
++		outlier_percentile = 100;
++
++	// Calculate the threshold weight for outlier detection
++	threshold_weight = (total_weight * outlier_percentile) / 100;
++
++	// Identify the bucket that corresponds to the outlier threshold
++	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
++		cumulative_weight += buckets[i].sum_of_weights;
++		if (cumulative_weight >= threshold_weight) {
++			outlier_threshold_bucket = i;
++			break;
++		}
++	}
++
++	// Calculate the average latency, excluding outliers
++	for (u8 i = 0; i <= outlier_threshold_bucket; i++) {
++		struct latency_bucket_small *bucket = &buckets[i];
++		if (i < outlier_threshold_bucket) {
++			sum_latency += bucket->weighted_sum_latency;
++			sum_weight += bucket->sum_of_weights;
++		} else {
++			// The threshold bucket's contribution is proportional
++			u64 remaining_weight =
++				threshold_weight - (cumulative_weight - bucket->sum_of_weights);
++			if (bucket->sum_of_weights > 0) {
++				sum_latency += div_u64(bucket->weighted_sum_latency *
++					remaining_weight, bucket->sum_of_weights);
++				sum_weight += remaining_weight;
++			}
++		}
++	}
++
++	// Shrink the model if it reaches at the readjustment threshold
++	if (params->small_count >= 1000ULL * model->lm_shrink_at_kreqs) {
++		reduction = model->lm_shrink_resist;
++		if (params->small_count >> reduction) {
++			params->small_sum_delay -= params->small_sum_delay >> reduction;
++			params->small_count     -= params->small_count     >> reduction;
++		}
++	}
++
++	if (!sum_weight)
++		return false;
++
++	// Accumulate the average latency into the statistics
++	params->small_sum_delay += sum_latency;
++	params->small_count     += sum_weight;
++
++	return true;
++}
++
++// Count the number of entries in aggregated large buckets
++static u64 lm_count_large_entries(struct latency_bucket_large *buckets) {
++	u64 total_weight = 0;
++	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++)
++		total_weight += buckets[i].sum_of_weights;
++	return total_weight;
++}
++
++// Update the large buckets in the latency model from aggregated data
++static bool lm_update_large_buckets(struct latency_model *model,
++		struct latency_model_params *params,
++		struct latency_bucket_large *buckets,
++		u64 total_weight, bool count_all) {
++	s64 sum_latency = 0;
++	u64 sum_block_size = 0, intercept;
++	u64 cumulative_weight = 0, threshold_weight = 0;
++	u64 sum_weight = 0;
++	u8  outlier_threshold_bucket = 0;
++	u8  outlier_percentile = LM_OUTLIER_PERCENTILE;
++	u8  reduction;
++
++	if (count_all)
++		outlier_percentile = 100;
++
++	// Calculate the threshold weight for outlier detection
++	threshold_weight = (total_weight * outlier_percentile) / 100;
++
++	// Identify the bucket that corresponds to the outlier threshold
++	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
++		cumulative_weight += buckets[i].sum_of_weights;
++		if (cumulative_weight >= threshold_weight) {
++			outlier_threshold_bucket = i;
++			break;
++		}
++	}
++
++	// Calculate the average latency and block size, excluding outliers
++	for (u8 i = 0; i <= outlier_threshold_bucket; i++) {
++		struct latency_bucket_large *bucket = &buckets[i];
++		if (i < outlier_threshold_bucket) {
++			sum_latency += bucket->weighted_sum_latency;
++			sum_block_size += bucket->weighted_sum_block_size;
++			sum_weight += bucket->sum_of_weights;
++		} else {
++			// The threshold bucket's contribution is proportional
++			u64 remaining_weight =
++				threshold_weight - (cumulative_weight - bucket->sum_of_weights);
++			if (bucket->sum_of_weights > 0) {
++				sum_latency += div_u64(bucket->weighted_sum_latency *
++					remaining_weight, bucket->sum_of_weights);
++				sum_block_size += div_u64(bucket->weighted_sum_block_size *
++					remaining_weight, bucket->sum_of_weights);
++				sum_weight += remaining_weight;
++			}
++		}
++	}
++
++	if (!sum_weight)
++		return false;
++
++	// Shrink the model if it reaches at the readjustment threshold
++	if (params->large_sum_bsize >= 0x40000000ULL * model->lm_shrink_at_gbytes) {
++		reduction = model->lm_shrink_resist;
++		if (params->large_sum_bsize >> reduction) {
++			params->large_sum_delay -= params->large_sum_delay >> reduction;
++			params->large_sum_bsize -= params->large_sum_bsize >> reduction;
++		}
++	}
++
++	// Accumulate the average delay into the statistics
++	intercept = params->base;
++	if (sum_latency > intercept)
++		sum_latency -= intercept;
++
++	params->large_sum_delay += sum_latency;
++	params->large_sum_bsize += sum_block_size;
++
++	return true;
++}
++
++static void reset_buckets(struct lm_buckets *buckets)
++{ memset(buckets, 0, sizeof(*buckets)); }
++
++static void lm_reset_pcpu_buckets(struct latency_model *model) {
++	int cpu;
++	for_each_possible_cpu(cpu) {
++		reset_buckets(per_cpu_ptr(model->pcpu_buckets, cpu));
++		reset_buckets(per_cpu_ptr(model->pcpu_snapshot, cpu));
++	}
++}
++
++// Update the latency model parameters and statistics
++static void latency_model_update(
++		struct adios_data *ad, struct latency_model *model) {
++	u64 now;
++	u64 small_weight, large_weight;
++	bool time_elapsed;
++	bool small_processed = false, large_processed = false;
++	struct lm_buckets *aggr = ad->aggr_buckets;
++	struct latency_bucket_small *asb;
++	struct latency_bucket_large *alb;
++	struct lm_buckets *pcpu_b, *snap;
++	unsigned long flags;
++	int cpu;
++	struct latency_model_params *old_params, *new_params;
++
++	spin_lock_irqsave(&model->update_lock, flags);
++
++	old_params = rcu_dereference_protected(model->params,
++				lockdep_is_held(&model->update_lock));
++	new_params = kmemdup(old_params, sizeof(*new_params), GFP_ATOMIC);
++	if (!new_params) {
++		spin_unlock_irqrestore(&model->update_lock, flags);
++		return;
++	}
++
++	// Aggregate deltas from all CPUs using snapshot-delta method.
++	// Per-CPU counters increase monotonically; we compute delta = current - snapshot.
++	for_each_possible_cpu(cpu) {
++		pcpu_b = per_cpu_ptr(model->pcpu_buckets, cpu);
++		snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
++
++		for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
++			u64 sw  = pcpu_b->small_bucket[i].sum_of_weights;
++			u64 sl  = pcpu_b->small_bucket[i].weighted_sum_latency;
++			u64 dsw = sw - snap->small_bucket[i].sum_of_weights;
++			u64 dsl = sl - snap->small_bucket[i].weighted_sum_latency;
++			snap->small_bucket[i].sum_of_weights = sw;
++			snap->small_bucket[i].weighted_sum_latency = sl;
++			if (dsw) {
++				asb = &aggr->small_bucket[i];
++				asb->sum_of_weights += dsw;
++				asb->weighted_sum_latency += dsl;
++			}
++
++			u64 lw  = pcpu_b->large_bucket[i].sum_of_weights;
++			u64 ll  = pcpu_b->large_bucket[i].weighted_sum_latency;
++			u64 lb  = pcpu_b->large_bucket[i].weighted_sum_block_size;
++			u64 dlw = lw - snap->large_bucket[i].sum_of_weights;
++			u64 dll = ll - snap->large_bucket[i].weighted_sum_latency;
++			u64 dlb = lb - snap->large_bucket[i].weighted_sum_block_size;
++			snap->large_bucket[i].sum_of_weights = lw;
++			snap->large_bucket[i].weighted_sum_latency = ll;
++			snap->large_bucket[i].weighted_sum_block_size = lb;
++			if (dlw) {
++				alb = &aggr->large_bucket[i];
++				alb->sum_of_weights += dlw;
++				alb->weighted_sum_latency += dll;
++				alb->weighted_sum_block_size += dlb;
++			}
++		}
++	}
++
++	// Count the number of entries in aggregated buckets
++	small_weight = lm_count_small_entries(aggr->small_bucket);
++	large_weight = lm_count_large_entries(aggr->large_bucket);
++
++	// Whether enough time has elapsed since the last update
++	now = jiffies;
++	time_elapsed = unlikely(!new_params->base) ||
++		new_params->last_update_jiffies +
++		msecs_to_jiffies(LM_INTERVAL_THRESHOLD) <= now;
++
++	// Update small buckets
++	if (small_weight && (time_elapsed ||
++			LM_SAMPLES_THRESHOLD <= small_weight || !new_params->base)) {
++		small_processed = lm_update_small_buckets(model, new_params,
++			aggr->small_bucket, small_weight, !new_params->base);
++		memset(&aggr->small_bucket[0], 0, sizeof(aggr->small_bucket));
++	}
++	// Update large buckets
++	if (large_weight && (time_elapsed ||
++			LM_SAMPLES_THRESHOLD <= large_weight || !new_params->slope)) {
++		large_processed = lm_update_large_buckets(model, new_params,
++			aggr->large_bucket, large_weight, !new_params->slope);
++		memset(&aggr->large_bucket[0], 0, sizeof(aggr->large_bucket));
++	}
++
++	// Update the base parameter if small bucket was processed
++	if (small_processed && likely(new_params->small_count))
++		new_params->base = div_u64(new_params->small_sum_delay,
++			new_params->small_count);
++
++	// Update the slope parameter if large bucket was processed
++	if (large_processed && likely(new_params->large_sum_bsize))
++		new_params->slope = div_u64(new_params->large_sum_delay,
++			DIV_ROUND_UP_ULL(new_params->large_sum_bsize, 1024));
++
++	// Update last updated jiffies if update happened or time has elapsed
++	if (small_processed || large_processed || time_elapsed)
++		new_params->last_update_jiffies = now;
++
++	rcu_assign_pointer(model->params, new_params);
++	spin_unlock_irqrestore(&model->update_lock, flags);
++
++	kfree_rcu(old_params, rcu);
++}
++
++// Determine the bucket index for a given measured and predicted latency
++static u8 lm_input_bucket_index(u64 measured, u64 predicted) {
++	u32 bucket_index;
++
++	if (measured < predicted * 2)
++		bucket_index = div_u64((measured * 20), predicted);
++	else if (measured < predicted * 5)
++		bucket_index = div_u64((measured * 10), predicted) + 20;
++	else
++		bucket_index = div_u64((measured * 3), predicted) + 40;
++
++	if (bucket_index >= LM_LAT_BUCKET_COUNT)
++		bucket_index = LM_LAT_BUCKET_COUNT - 1;
++
++	return (u8)bucket_index;
++}
++
++// Input latency data into the latency model
++static void latency_model_input(struct adios_data *ad,
++		struct latency_model *model,
++		u32 block_size, u64 latency, u64 pred_lat, u32 weight) {
++	unsigned long flags;
++	u8 bucket_index;
++	struct lm_buckets *buckets;
++	u64 current_base;
++	struct latency_model_params *params;
++
++	local_irq_save(flags);
++	buckets = per_cpu_ptr(model->pcpu_buckets, __smp_processor_id());
++
++	rcu_read_lock();
++	params = rcu_dereference(model->params);
++	current_base = params->base;
++	rcu_read_unlock();
++
++	if (block_size <= LM_BLOCK_SIZE_THRESHOLD) {
++		// Handle small requests
++		bucket_index = lm_input_bucket_index(latency, current_base ?: 1);
++
++		buckets->small_bucket[bucket_index].sum_of_weights += weight;
++		buckets->small_bucket[bucket_index].weighted_sum_latency +=
++			latency * weight;
++
++		local_irq_restore(flags);
++
++		if (unlikely(!current_base)) {
++			latency_model_update(ad, model);
++			return;
++		}
++	} else {
++		// Handle large requests
++		if (!current_base || !pred_lat) {
++			local_irq_restore(flags);
++			return;
++		}
++
++		bucket_index = lm_input_bucket_index(latency, pred_lat);
++
++		buckets->large_bucket[bucket_index].sum_of_weights += weight;
++		buckets->large_bucket[bucket_index].weighted_sum_latency +=
++			latency * weight;
++		buckets->large_bucket[bucket_index].weighted_sum_block_size +=
++			block_size * weight;
++
++		local_irq_restore(flags);
++	}
++}
++
++// Predict the latency for a given block size using the latency model
++static u64 latency_model_predict(struct latency_model *model, u32 block_size) {
++	u64 result;
++	struct latency_model_params *params;
++
++	rcu_read_lock();
++	params = rcu_dereference(model->params);
++
++	result = params->base;
++	if (block_size > LM_BLOCK_SIZE_THRESHOLD)
++		result += params->slope *
++			DIV_ROUND_UP_ULL(block_size - LM_BLOCK_SIZE_THRESHOLD, 1024);
++
++	rcu_read_unlock();
++
++	return result;
++}
++
++// Determine the type of operation based on request flags
++static u8 adios_optype(struct request *rq) {
++	switch (rq->cmd_flags & REQ_OP_MASK) {
++	case REQ_OP_READ:
++		return ADIOS_READ;
++	case REQ_OP_WRITE:
++		return ADIOS_WRITE;
++	case REQ_OP_DISCARD:
++		return ADIOS_DISCARD;
++	default:
++		return ADIOS_OTHER;
++	}
++}
++
++static inline u8 adios_optype_not_read(struct request *rq) {
++	return (rq->cmd_flags & REQ_OP_MASK) != REQ_OP_READ;
++}
++
++// Helper function to retrieve adios_rq_data from a request
++static inline struct adios_rq_data *get_rq_data(struct request *rq) {
++	return rq->elv.priv[0];
++}
++
++static inline
++void set_adios_state(struct adios_data *ad, u32 shift, u32 idx, bool flag) {
++	if (flag)
++		atomic_or(1U << (idx + shift), &ad->state);
++	else
++		atomic_andnot(1U << (idx + shift), &ad->state);
++}
++
++static inline u32 get_adios_state(struct adios_data *ad)
++{ return atomic_read(&ad->state); }
++
++static inline u32 eval_this_adios_state(u32 state, u32 shift)
++{ return (state >> shift) & 0x3; }
++
++static inline u32 eval_adios_state(struct adios_data *ad, u32 shift)
++{ return eval_this_adios_state(get_adios_state(ad), shift); }
++
++// Add a request to the deadline-sorted red-black tree
++static void add_to_dl_tree(
++		struct adios_data *ad, bool dl_idx, struct request *rq) {
++	struct rb_root_cached *root = &ad->dl_tree[dl_idx];
++	struct rb_node **link = &(root->rb_root.rb_node), *parent = NULL;
++	bool leftmost = true;
++	struct adios_rq_data *rd = get_rq_data(rq);
++	struct dl_group *dlg;
++	u64 deadline;
++	bool was_empty = RB_EMPTY_ROOT(&root->rb_root);
++
++	/* Tier-2: Synchronous Requests
++	 * - Needs to be FIFO within a same optype
++	 * - Relaxed order between different optypes
++	 * - basically needs to be processed in early time */
++	rd->deadline = rq->start_time_ns;
++
++	/* Tier-3: Aynchronous Requests
++	 * - Can be reordered and delayed freely */
++	if (!(rq->cmd_flags & REQ_SYNC)) {
++		rd->deadline += ad->latency_target[adios_optype(rq)];
++		if (!compliant(ad, ADIOS_CF_FIXORDER))
++			rd->deadline += rd->pred_lat;
++	}
++
++	// Now quantize the deadline (-> dlg->deadline == RB-Tree key)
++	deadline = rd->deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
++
++	while (*link) {
++		dlg = rb_entry(*link, struct dl_group, node);
++		s64 diff = deadline - dlg->deadline;
++
++		parent = *link;
++		if (diff < 0) {
++			link = &((*link)->rb_left);
++		} else if (diff > 0) {
++			link = &((*link)->rb_right);
++			leftmost = false;
++		} else { // diff == 0
++			goto found;
++		}
++	}
++
++	dlg = rb_entry_safe(parent, struct dl_group, node);
++	if (!dlg || dlg->deadline != deadline) {
++		dlg = kmem_cache_zalloc(ad->dl_group_pool, GFP_ATOMIC);
++		if (!dlg)
++			return;
++		dlg->deadline = deadline;
++		INIT_LIST_HEAD(&dlg->rqs);
++		rb_link_node(&dlg->node, parent, link);
++		rb_insert_color_cached(&dlg->node, root, leftmost);
++	}
++found:
++	list_add_tail(&rd->dl_node, &dlg->rqs);
++	rd->dl_group = &dlg->rqs;
++
++	if (was_empty)
++		set_adios_state(ad, ADIOS_STATE_DL, dl_idx, true);
++}
++
++// Remove a request from the deadline-sorted red-black tree
++static void del_from_dl_tree(
++		struct adios_data *ad, bool dl_idx, struct request *rq) {
++	struct rb_root_cached *root = &ad->dl_tree[dl_idx];
++	struct adios_rq_data *rd = get_rq_data(rq);
++	struct dl_group *dlg = container_of(rd->dl_group, struct dl_group, rqs);
++
++	list_del_init(&rd->dl_node);
++	if (list_empty(&dlg->rqs)) {
++		rb_erase_cached(&dlg->node, root);
++		kmem_cache_free(ad->dl_group_pool, dlg);
++	}
++	rd->dl_group = NULL;
++
++	if (RB_EMPTY_ROOT(&ad->dl_tree[dl_idx].rb_root))
++		set_adios_state(ad, ADIOS_STATE_DL, dl_idx, false);
++}
++
++// Remove a request from the scheduler
++static void remove_request(struct adios_data *ad, struct request *rq) {
++	bool dl_idx = adios_optype_not_read(rq);
++	struct request_queue *q = rq->q;
++	struct adios_rq_data *rd = get_rq_data(rq);
++
++	list_del_init(&rq->queuelist);
++
++	// We might not be on the rbtree, if we are doing an insert merge
++	if (rd->dl_group)
++		del_from_dl_tree(ad, dl_idx, rq);
++
++	elv_rqhash_del(q, rq);
++	if (q->last_merge == rq)
++		q->last_merge = NULL;
++}
++
++// We limit the depth of request allocation for asynchronous and write requests
++static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
++	struct adios_data *ad = data->q->elevator->elevator_data;
++
++	// Do not throttle synchronous reads
++	if (op_is_sync(opf) && !op_is_write(opf))
++		return;
++
++	/*
++	 * sbitmap's __map_depth_with_shallow() has taken shallow_depth in
++	 * whole-queue units since 6.12 (the same release mq-deadline's
++	 * dd_to_word_depth() was dropped) and does the per-word division
++	 * itself. Passing an already per-word value here (the old
++	 * to_word_depth() helper) got it squared away: word_depth^2 /
++	 * sb->depth, silently capping async/write allocation at <= 64 tags
++	 * regardless of async_depth. Pass the raw queue-wide depth, matching
++	 * mq-deadline/kyber.
++	 */
++	data->shallow_depth = ad->async_depth;
++}
++
++// The number of requests in the queue was notified from the block layer
++static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
++	struct request_queue *q = hctx->queue;
++	struct adios_data *ad = q->elevator->elevator_data;
++	struct blk_mq_tags *tags = hctx->sched_tags;
++
++	ad->async_depth = q->nr_requests;
++
++	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, ad->async_depth);
++}
++
++// Handle request merging after a merge operation
++static void adios_request_merged(struct request_queue *q, struct request *req,
++				  enum elv_merge type) {
++	bool dl_idx = adios_optype_not_read(req);
++	struct adios_data *ad = q->elevator->elevator_data;
++
++	// Reposition request in the deadline-sorted tree
++	del_from_dl_tree(ad, dl_idx, req);
++	add_to_dl_tree(ad, dl_idx, req);
++}
++
++// Handle merging of requests after one has been merged into another
++static void adios_merged_requests(struct request_queue *q, struct request *req,
++				   struct request *next) {
++	struct adios_data *ad = q->elevator->elevator_data;
++
++	lockdep_assert_held(&ad->lock);
++
++	// kill knowledge of next, this one is a goner
++	remove_request(ad, next);
++}
++
++// Try to merge a bio into an existing rq before associating it with an rq
++static bool adios_bio_merge(struct request_queue *q, struct bio *bio,
++		unsigned int nr_segs) {
++	unsigned long flags;
++	struct adios_data *ad = q->elevator->elevator_data;
++	struct request *free = NULL;
++	bool ret;
++
++	if (!spin_trylock_irqsave(&ad->lock, flags))
++		return false;
++
++	ret = blk_mq_sched_try_merge(q, bio, nr_segs, &free);
++	spin_unlock_irqrestore(&ad->lock, flags);
++
++	if (free)
++		blk_mq_free_request(free);
++
++	return ret;
++}
++
++static bool merge_or_insert_to_dl_tree(struct adios_data *ad,
++		struct request *rq, struct request_queue *q, struct list_head *free) {
++	if (blk_mq_sched_try_insert_merge(q, rq, free))
++		return true;
++
++	bool dl_idx = adios_optype_not_read(rq);
++	add_to_dl_tree(ad, dl_idx, rq);
++
++	if (rq_mergeable(rq)) {
++		elv_rqhash_add(q, rq);
++		if (!q->last_merge)
++			q->last_merge = rq;
++	}
++
++	return false;
++}
++
++static void insert_to_prio_queue(struct adios_data *ad,
++		struct request *rq, bool pq_idx) {
++	struct adios_rq_data *rd = get_rq_data(rq);
++
++	/* We're sure that rd->managed == true */
++	union adios_in_flight_rqs ifr = {
++		.count          = 1,
++		.total_pred_lat = rd->pred_lat,
++	};
++	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
++
++	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
++		bool was_empty = list_empty(&ad->prio_queue[pq_idx]);
++		list_add_tail(&rq->queuelist, &ad->prio_queue[pq_idx]);
++		if (was_empty)
++			set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, true);
++	}
++}
++
++// Insert a request into the scheduler (after Read & Write models stabilized)
++static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
++		struct request *rq, blk_insert_t insert_flags, struct list_head *free) {
++	struct request_queue *q = hctx->queue;
++	struct adios_data *ad = q->elevator->elevator_data;
++	struct adios_rq_data *rd = get_rq_data(rq);
++	u8 optype = adios_optype(rq);
++
++	rd->managed = true;
++	rd->block_size = blk_rq_bytes(rq);
++	rd->pred_lat =
++		latency_model_predict(&ad->latency_model[optype], rd->block_size);
++	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
++		rd->pred_lat = ad->lat_model_latency_limit;
++
++	/* Tier-0: BLK_MQ_INSERT_AT_HEAD Requests */
++	if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
++		insert_to_prio_queue(ad, rq, 0);
++		return;
++	}
++
++	if (merge_or_insert_to_dl_tree(ad, rq, q, free))
++		return;
++}
++
++// Insert a request into the scheduler (before Read & Write models stabilizes)
++static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
++		struct request *rq, blk_insert_t insert_flags, struct list_head *free) {
++	struct adios_data *ad = hctx->queue->elevator->elevator_data;
++	struct adios_rq_data *rd = get_rq_data(rq);
++	u8 optype = adios_optype(rq);
++	u8 pq_idx = !(insert_flags & BLK_MQ_INSERT_AT_HEAD);
++	bool stable = false;
++
++	rd->managed = true;
++	rd->block_size = blk_rq_bytes(rq);
++	rd->pred_lat =
++		latency_model_predict(&ad->latency_model[optype], rd->block_size);
++	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
++		rd->pred_lat = ad->lat_model_latency_limit;
++
++	insert_to_prio_queue(ad, rq, pq_idx);
++
++	rcu_read_lock();
++	if (rcu_dereference(ad->latency_model[ADIOS_READ].params)->base > 0 &&
++		rcu_dereference(ad->latency_model[ADIOS_WRITE].params)->base > 0)
++			stable = true;
++	rcu_read_unlock();
++
++	if (stable)
++		ad->models_stable = true;
++}
++
++// Insert multiple requests into the scheduler
++static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
++				   struct list_head *list,
++				   blk_insert_t insert_flags) {
++	struct request_queue *q = hctx->queue;
++	struct adios_data *ad = q->elevator->elevator_data;
++	struct request *rq;
++	bool stop = false;
++	LIST_HEAD(free);
++
++	do {
++	scoped_guard(spinlock_irqsave, &ad->lock)
++	for (int i = 0; i < ADIOS_MAX_INSERTS_PER_LOCK; i++) {
++		if (list_empty(list)) {
++			stop = true;
++			break;
++		}
++		rq = list_first_entry(list, struct request, queuelist);
++		list_del_init(&rq->queuelist);
++		if (likely(ad->models_stable))
++			insert_request_post_stability(hctx, rq, insert_flags, &free);
++		else
++			insert_request_pre_stability(hctx, rq, insert_flags, &free);
++	}} while (!stop);
++
++	blk_mq_free_requests(&free);
++}
++
++// Prepare a request before it is inserted into the scheduler
++static void adios_prepare_request(struct request *rq) {
++	struct adios_data *ad = rq->q->elevator->elevator_data;
++	struct adios_rq_data *rd;
++
++	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
++	memset(rd, 0, sizeof(*rd));
++	rd->rq = rq;
++	rq->elv.priv[0] = rd;
++}
++
++static struct adios_rq_data *get_dl_first_rd(struct adios_data *ad, bool idx) {
++	struct rb_root_cached *root = &ad->dl_tree[idx];
++	struct rb_node *first = rb_first_cached(root);
++	struct dl_group *dl_group = rb_entry(first, struct dl_group, node);
++
++	return list_first_entry(&dl_group->rqs, struct adios_rq_data, dl_node);
++}
++
++// Comparison function for sorting requests by block address
++static int cmp_rq_pos(void *priv,
++		const struct list_head *a, const struct list_head *b) {
++	struct request *rq_a = list_entry(a, struct request, queuelist);
++	struct request *rq_b = list_entry(b, struct request, queuelist);
++	u64 pos_a = blk_rq_pos(rq_a);
++	u64 pos_b = blk_rq_pos(rq_b);
++
++	return (int)(pos_a > pos_b) - (int)(pos_a < pos_b);
++}
++
++#ifndef list_last_entry_or_null
++#define list_last_entry_or_null(ptr, type, member) \
++	(!list_empty(ptr) ? list_last_entry(ptr, type, member) : NULL)
++#endif
++
++// Update the elevator direction
++static void update_elv_direction(struct adios_data *ad) {
++	if (!ad->is_rotational)
++		return;
++
++	bool page = ad->bq_page;
++	struct list_head *q = &ad->batch_queue[page][1];
++	if (ad->bq_batch_order[page] < ADIOS_BO_ELEVATOR || list_empty(q)) {
++		ad->elv_direction = 0;
++		return;
++	}
++
++	// Get first and last request positions in the queue
++	struct request *rq_a = list_first_entry(q, struct request, queuelist);
++	struct request *rq_b = list_last_entry (q, struct request, queuelist);
++	u64 pos_a = blk_rq_pos(rq_a);
++	u64 pos_b = blk_rq_pos(rq_b);
++	u64 avg_rq_pos = (pos_a + pos_b) >> 1;
++
++	ad->elv_direction = !!(ad->head_pos > avg_rq_pos);
++}
++
++// Fill the batch queues with requests from the deadline-sorted red-black tree
++static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
++	struct adios_rq_data *rd;
++	struct request *rq;
++	struct list_head *dest_q;
++	u8  dest_idx;
++	u64 added_lat = 0;
++	u32 optype_count[ADIOS_OPTYPES] = {0};
++	u32 count = 0;
++	u8 optype;
++	bool page = !ad->bq_page, dl_idx, bias_idx, update_bias;
++	u32 dl_queued;
++	u8 bq_batch_order;
++	bool stop = false;
++
++	// Reset batch queue counts for the back page
++	memset(&ad->batch_count[page], 0, sizeof(ad->batch_count[page]));
++
++	ad->bq_batch_order[page] =
++		bq_batch_order = ad->batch_order;
++
++	do {
++	scoped_guard(spinlock_irqsave, &ad->lock)
++	for (int i = 0; i < ADIOS_MAX_DELETES_PER_LOCK; i++) {
++		bool has_base = false;
++
++		dl_queued = eval_adios_state(ad, ADIOS_STATE_DL);
++		// Check if there are any requests queued in the deadline tree
++		if (!dl_queued) {
++			stop = true;
++			break;
++		}
++
++		// Reads if both queues have requests, otherwise pick the non-empty.
++		dl_idx = dl_queued >> 1;
++
++		// Get the first request from the deadline-sorted tree
++		rd = get_dl_first_rd(ad, dl_idx);
++
++		bias_idx = ad->dl_bias < 0;
++		// If read and write requests are queued, choose one based on bias
++		if (dl_queued == 0x3) {
++			struct adios_rq_data *trd[2] = {get_dl_first_rd(ad, 0), rd};
++			rd = trd[bias_idx];
++
++			update_bias = (trd[bias_idx]->deadline > trd[!bias_idx]->deadline);
++		} else
++			update_bias = (bias_idx == dl_idx);
++
++		rq = rd->rq;
++		optype = adios_optype(rq);
++
++		rcu_read_lock();
++		has_base =
++			!!rcu_dereference(ad->latency_model[optype].params)->base;
++		rcu_read_unlock();
++
++		// Check batch size and total predicted latency
++		if (count && (!has_base ||
++				ad->batch_count[page][optype] >= ad->batch_limit[optype] ||
++				(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
++			stop = true;
++			break;
++		}
++
++		if (update_bias) {
++			s64 sign = ((s64)bias_idx << 1) - 1;
++			if (unlikely(!rd->pred_lat))
++				ad->dl_bias = sign;
++			else
++				// Adjust the bias based on the predicted latency
++				ad->dl_bias += sign * (s64)((rd->pred_lat *
++					adios_prio_to_wmult[ad->dl_prio[bias_idx] + 20]) >> 10);
++		}
++
++		remove_request(ad, rq);
++
++		// Add request to the corresponding batch queue
++		dest_idx = (bq_batch_order == ADIOS_BO_OPTYPE || optype == ADIOS_OTHER)?
++			optype : !!(rd->deadline != rq->start_time_ns);
++		dest_q = &ad->batch_queue[page][dest_idx];
++		list_add_tail(&rq->queuelist, dest_q);
++		ad->bq_state[page] |= 1U << dest_idx;
++		ad->batch_count[page][optype]++;
++		optype_count[optype]++;
++		added_lat += rd->pred_lat;
++		count++;
++	}} while (!stop);
++
++	if (bq_batch_order == ADIOS_BO_ELEVATOR && ad->batch_count[page][1] > 1)
++			list_sort(NULL, &ad->batch_queue[page][1], cmp_rq_pos);
++
++	if (count) {
++		/* We're sure that every request's rd->managed == true */
++		union adios_in_flight_rqs ifr = {
++			.count          = count,
++			.total_pred_lat = added_lat,
++		};
++		atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
++
++		set_adios_state(ad, ADIOS_STATE_BQ, page, true);
++
++		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
++			if (ad->batch_actual_max_size[optype] < optype_count[optype])
++				ad->batch_actual_max_size[optype] = optype_count[optype];
++		if (ad->batch_actual_max_total < count)
++			ad->batch_actual_max_total = count;
++	}
++	return count;
++}
++
++// Flip to the next batch queue page
++static void flip_bq_page(struct adios_data *ad) {
++	ad->bq_page = !ad->bq_page;
++	update_elv_direction(ad);
++}
++
++// Pop a request from the specified index (optype or elevator tier)
++static inline struct request *pop_bq_request(
++		struct adios_data *ad, u8 idx, bool direction) {
++	bool page = ad->bq_page;
++	struct list_head *q = &ad->batch_queue[page][idx];
++	struct request *rq = direction ?
++		list_last_entry_or_null (q, struct request, queuelist):
++		list_first_entry_or_null(q, struct request, queuelist);
++	if (rq) {
++		list_del_init(&rq->queuelist);
++		if (list_empty(q))
++			ad->bq_state[page] &= ~(1U << idx);
++	}
++	return rq;
++}
++
++static struct request *pop_next_bq_request_optype(struct adios_data *ad) {
++	u32 bq_state = ad->bq_state[ad->bq_page];
++	if (!bq_state) return NULL;
++
++	struct request *rq;
++	u32 bq_idx = __builtin_ctz(bq_state);
++
++	// Dispatch based on optype (FIFO within each) or single-queue elevator
++	rq = pop_bq_request(ad, bq_idx, false);
++	return rq;
++}
++
++static struct request *pop_next_bq_request_elevator(struct adios_data *ad) {
++	u32 bq_state = ad->bq_state[ad->bq_page];
++	if (!bq_state) return NULL;
++
++	struct request *rq;
++	u32 bq_idx = __builtin_ctz(bq_state);
++	bool direction = (bq_idx == 1) & ad->elv_direction;
++
++	// Tier-2 (sync) is always high priority
++	// Tier-3 (async) uses the pre-calculated elevator direction
++	rq = pop_bq_request(ad, bq_idx, direction);
++
++	/* If batch queue for the sync requests just became empty */
++	if (bq_idx == 0 && rq && !(bq_state & 0x1))
++		update_elv_direction(ad);
++
++	return rq;
++}
++
++// Returns the state of the batch queue page
++static inline bool bq_page_has_rq(u32 bq_state, bool page) {
++	return bq_state & (1U << page);
++}
++
++// Dispatch a request from the batch queues
++static struct request *dispatch_from_bq(struct adios_data *ad) {
++	struct request *rq;
++
++	guard(spinlock_irqsave)(&ad->bq_lock);
++
++	u32 state = get_adios_state(ad);
++	u32 bq_state = eval_this_adios_state(state, ADIOS_STATE_BQ);
++	u32 bq_curr_page_has_rq = bq_page_has_rq(bq_state, ad->bq_page);
++	union adios_in_flight_rqs ifr;
++	ifr.scalar = atomic64_read(&ad->in_flight_rqs.atomic);
++	u64 tpl = ifr.total_pred_lat;
++
++	// Refill the batch queues if the back page is empty, dl_tree has work, and
++	// current page is empty or the total ongoing latency is below the threshold
++	if (!bq_page_has_rq(bq_state, !ad->bq_page) &&
++			(!bq_curr_page_has_rq || (!tpl || tpl < div_u64(
++			ad->global_latency_window * ad->bq_refill_below_ratio, 100))) &&
++			eval_this_adios_state(state, ADIOS_STATE_DL))
++		fill_batch_queues(ad, tpl);
++
++	// If current batch queue page is empty, and the other page has work, flip
++	if (!bq_curr_page_has_rq &&
++			bq_page_has_rq(eval_adios_state(ad, ADIOS_STATE_BQ), !ad->bq_page))
++		flip_bq_page(ad);
++
++	// Use the per-page state to decide the dispatch logic, ensuring correctness
++	rq = (ad->bq_batch_order[ad->bq_page] == ADIOS_BO_ELEVATOR) ?
++		pop_next_bq_request_elevator(ad):
++		pop_next_bq_request_optype(ad);
++
++	if (rq) {
++		bool page = ad->bq_page;
++		bool is_empty = !ad->bq_state[page];
++		if (is_empty)
++			set_adios_state(ad, ADIOS_STATE_BQ, page, false);
++		return rq;
++	}
++
++	return NULL;
++}
++
++// Dispatch a request from the priority queue
++static struct request *dispatch_from_pq(struct adios_data *ad) {
++	struct request *rq = NULL;
++
++	guard(spinlock_irqsave)(&ad->pq_lock);
++	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
++	u8  pq_idx = pq_state >> 1;
++	struct list_head *q = &ad->prio_queue[pq_idx];
++
++	if (unlikely(list_empty(q))) return NULL;
++
++	rq = list_first_entry(q, struct request, queuelist);
++	list_del_init(&rq->queuelist);
++	if (list_empty(q)) {
++		set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, false);
++		update_elv_direction(ad);
++	}
++	return rq;
++}
++
++
++// Dispatch a request to the hardware queue
++static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx) {
++	struct adios_data *ad = hctx->queue->elevator->elevator_data;
++	struct request *rq;
++
++	rq = dispatch_from_pq(ad);
++	if (rq)
++		goto found;
++
++	rq = dispatch_from_bq(ad);
++	if (rq)
++		goto found;
++
++	return NULL;
++found:
++	if (ad->is_rotational)
++		ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
++
++	rq->rq_flags |= RQF_STARTED;
++	return rq;
++}
++
++// Timer callback function to periodically update latency models
++static void update_timer_callback(struct timer_list *t) {
++	struct adios_data *ad = from_timer(ad, t, update_timer);
++
++	for (u8 optype = 0; optype < ADIOS_OPTYPES; optype++)
++		latency_model_update(ad, &ad->latency_model[optype]);
++}
++
++// Handle the completion of a request
++static void adios_completed_request(struct request *rq, u64 now) {
++	struct adios_data *ad = rq->q->elevator->elevator_data;
++	struct adios_rq_data *rd = get_rq_data(rq);
++	union adios_in_flight_rqs ifr = { .scalar = 0 };
++
++	if (rd->managed) {
++		union adios_in_flight_rqs ifr_to_sub = {
++			.count          = 1,
++			.total_pred_lat = rd->pred_lat,
++		};
++		ifr.scalar = atomic64_sub_return(
++			ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
++	}
++	u8 optype = adios_optype(rq);
++
++	unsigned long flags;
++	struct adios_pcpu_completion *pc;
++
++	local_irq_save(flags);
++	pc = this_cpu_ptr(ad->pcpu_completion);
++
++	if (optype == ADIOS_OTHER) {
++		// Non-positional commands make the head position unpredictable.
++		// Invalidate our knowledge of the last completed position.
++		if (ad->is_rotational)
++			pc->last_completed_pos = 0;
++		local_irq_restore(flags);
++		return;
++	}
++
++	u64 lct = pc->last_completed_time ?: rq->io_start_time_ns;
++	pc->last_completed_time = (ifr.count) ? now : 0;
++
++	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
++		local_irq_restore(flags);
++		return;
++	}
++
++	u64 latency = now - lct;
++
++	u32 weight = 1;
++	if (ad->is_rotational) {
++		sector_t current_pos = blk_rq_pos(rq);
++		// Only calculate seek distance if we have a valid last position.
++		if (pc->last_completed_pos > 0) {
++			u64 seek_distance = abs(
++				(s64)current_pos - (s64)pc->last_completed_pos);
++			if (seek_distance)
++				weight = 65 - __builtin_clzll(seek_distance);
++		}
++		// Update (or re-synchronize) our knowledge of the head position.
++		pc->last_completed_pos = current_pos + blk_rq_sectors(rq);
++	}
++
++	local_irq_restore(flags);
++
++	if (latency > ad->lat_model_latency_limit)
++		return;
++
++	latency_model_input(ad, &ad->latency_model[optype],
++		rd->block_size, latency, rd->pred_lat, weight);
++	timer_reduce(&ad->update_timer, jiffies + msecs_to_jiffies(100));
++}
++
++// Clean up after a request is finished
++static void adios_finish_request(struct request *rq) {
++	struct adios_data *ad = rq->q->elevator->elevator_data;
++
++	if (rq->elv.priv[0]) {
++		// Free adios_rq_data back to the memory pool
++		mempool_free(get_rq_data(rq), ad->rq_data_pool);
++		rq->elv.priv[0] = NULL;
++	}
++}
++
++// Check if there are any requests available for dispatch
++static bool adios_has_work(struct blk_mq_hw_ctx *hctx) {
++	struct adios_data *ad = hctx->queue->elevator->elevator_data;
++
++	return atomic_read(&ad->state) != 0;
++}
++
++// Initialize the scheduler-specific data for a hardware queue
++static int adios_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx) {
++	adios_depth_updated(hctx);
++	return 0;
++}
++
++// Initialize the scheduler-specific data when initializing the request queue
++static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
++	struct adios_data *ad;
++	struct elevator_queue *eq;
++	int ret = -ENOMEM;
++	u8 optype = 0;
++
++	eq = elevator_alloc(q, e);
++	if (!eq) {
++		pr_err("adios: Failed to allocate the elevator\n");
++		return ret;
++	}
++
++	ad = kzalloc_node(sizeof(*ad), GFP_KERNEL, q->node);
++	if (!ad) {
++		pr_err("adios: Failed to create adios_data\n");
++		goto put_eq;
++	}
++
++	// Create a memory pool for adios_rq_data
++	ad->rq_data_cache = kmem_cache_create("adios_rq_data",
++						sizeof(struct adios_rq_data),
++						0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ad->rq_data_cache) {
++		pr_err("adios: Failed to create rq_data_cache\n");
++		goto free_ad;
++	}
++
++	ad->rq_data_pool = mempool_create_slab_pool(
++						q->nr_requests, ad->rq_data_cache);
++	if (!ad->rq_data_pool) {
++		pr_err("adios: Failed to create rq_data_pool\n");
++		goto destroy_rq_data_cache;
++	}
++
++	/* Create a memory pool for dl_group */
++	ad->dl_group_pool = kmem_cache_create("dl_group_pool",
++						sizeof(struct dl_group),
++						0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ad->dl_group_pool) {
++		pr_err("adios: Failed to create dl_group_pool\n");
++		goto destroy_rq_data_pool;
++	}
++
++	for (int i = 0; i < ADIOS_PQ_LEVELS; i++)
++		INIT_LIST_HEAD(&ad->prio_queue[i]);
++
++	for (u8 i = 0; i < ADIOS_DL_TYPES; i++) {
++		ad->dl_tree[i] = RB_ROOT_CACHED;
++		ad->dl_prio[i] = default_dl_prio[i];
++	}
++	ad->dl_bias = 0;
++
++	for (u8 page = 0; page < ADIOS_BQ_PAGES; page++)
++		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
++			INIT_LIST_HEAD(&ad->batch_queue[page][optype]);
++
++	ad->aggr_buckets = kzalloc(sizeof(*ad->aggr_buckets), GFP_KERNEL);
++	if (!ad->aggr_buckets) {
++		pr_err("adios: Failed to allocate aggregation buckets\n");
++		goto destroy_dl_group_pool;
++	}
++
++	ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
++	if (!ad->pcpu_completion) {
++		pr_err("adios: Failed to allocate per-CPU completion data\n");
++		goto free_aggr_buckets;
++	}
++
++	for (optype = 0; optype < ADIOS_OPTYPES; optype++) {
++		struct latency_model *model = &ad->latency_model[optype];
++		struct latency_model_params *params;
++
++		spin_lock_init(&model->update_lock);
++		params = kzalloc(sizeof(*params), GFP_KERNEL);
++		if (!params) {
++			pr_err("adios: Failed to allocate latency_model_params\n");
++			goto free_buckets;
++		}
++		params->last_update_jiffies = jiffies;
++		RCU_INIT_POINTER(model->params, params);
++
++		model->pcpu_buckets = alloc_percpu(struct lm_buckets);
++		if (!model->pcpu_buckets) {
++			pr_err("adios: Failed to allocate per-CPU buckets\n");
++			kfree(params);
++			goto free_buckets;
++		}
++
++		model->pcpu_snapshot = alloc_percpu(struct lm_buckets);
++		if (!model->pcpu_snapshot) {
++			pr_err("adios: Failed to allocate per-CPU snapshot\n");
++			free_percpu(model->pcpu_buckets);
++			kfree(params);
++			goto free_buckets;
++		}
++
++		model->lm_shrink_at_kreqs  = default_lm_shrink_at_kreqs;
++		model->lm_shrink_at_gbytes = default_lm_shrink_at_gbytes;
++		model->lm_shrink_resist    = default_lm_shrink_resist;
++	}
++
++	for (optype = 0; optype < ADIOS_OPTYPES; optype++) {
++		ad->latency_target[optype] = default_latency_target[optype];
++		ad->batch_limit[optype] = default_batch_limit[optype];
++	}
++
++	eq->elevator_data = ad;
++
++	ad->is_rotational = !!(q->limits.features & BLK_FEAT_ROTATIONAL);
++	ad->global_latency_window = (ad->is_rotational)?
++		default_global_latency_window_rotational:
++		default_global_latency_window;
++	ad->bq_refill_below_ratio = default_bq_refill_below_ratio;
++	ad->lat_model_latency_limit = default_lat_model_latency_limit;
++	ad->batch_order = default_batch_order;
++	ad->compliance_flags = default_compliance_flags;
++
++	ad->models_stable = false;
++
++	atomic_set(&ad->state, 0);
++
++	spin_lock_init(&ad->lock);
++	spin_lock_init(&ad->pq_lock);
++	spin_lock_init(&ad->bq_lock);
++
++	timer_setup(&ad->update_timer, update_timer_callback, 0);
++
++	/* We dispatch from request queue wide instead of hw queue */
++	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
++
++	ad->queue = q;
++	blk_stat_enable_accounting(q);
++
++	q->elevator = eq;
++	return 0;
++
++free_buckets:
++	pr_err("adios: Failed to allocate per-cpu buckets\n");
++	while (optype-- > 0) {
++		struct latency_model *prev_model = &ad->latency_model[optype];
++		kfree(rcu_access_pointer(prev_model->params));
++		free_percpu(prev_model->pcpu_snapshot);
++		free_percpu(prev_model->pcpu_buckets);
++	}
++	free_percpu(ad->pcpu_completion);
++free_aggr_buckets:
++	kfree(ad->aggr_buckets);
++destroy_dl_group_pool:
++	kmem_cache_destroy(ad->dl_group_pool);
++destroy_rq_data_pool:
++	mempool_destroy(ad->rq_data_pool);
++destroy_rq_data_cache:
++	kmem_cache_destroy(ad->rq_data_cache);
++free_ad:
++	kfree(ad);
++put_eq:
++	kobject_put(&eq->kobj);
++	return ret;
++}
++
++// Clean up and free resources when exiting the scheduler
++static void adios_exit_sched(struct elevator_queue *e) {
++	struct adios_data *ad = e->elevator_data;
++
++	timer_shutdown_sync(&ad->update_timer);
++
++	for (int i = 0; i < 2; i++)
++		WARN_ON_ONCE(!list_empty(&ad->prio_queue[i]));
++
++	for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
++		struct latency_model *model = &ad->latency_model[i];
++		struct latency_model_params *params = rcu_access_pointer(model->params);
++
++		RCU_INIT_POINTER(model->params, NULL);
++		kfree_rcu(params, rcu);
++
++		free_percpu(model->pcpu_snapshot);
++		free_percpu(model->pcpu_buckets);
++	}
++
++	synchronize_rcu();
++
++	free_percpu(ad->pcpu_completion);
++	kfree(ad->aggr_buckets);
++
++	mempool_destroy(ad->rq_data_pool);
++	kmem_cache_destroy(ad->rq_data_cache);
++
++	if (ad->dl_group_pool)
++		kmem_cache_destroy(ad->dl_group_pool);
++
++	blk_stat_disable_accounting(ad->queue);
++
++	kfree(ad);
++}
++
++static void sideload_latency_model(
++		struct latency_model *model, u64 base, u64 slope) {
++	struct latency_model_params *old_params, *new_params;
++	unsigned long flags;
++
++	new_params = kzalloc(sizeof(*new_params), GFP_KERNEL);
++	if (!new_params)
++		return;
++
++	spin_lock_irqsave(&model->update_lock, flags);
++
++	old_params = rcu_dereference_protected(model->params,
++			lockdep_is_held(&model->update_lock));
++
++	new_params->last_update_jiffies = jiffies;
++
++	// Initialize base and its statistics as a single sample.
++	new_params->base = base;
++	new_params->small_sum_delay = base;
++	new_params->small_count = 1;
++
++	// Initialize slope and its statistics as a single sample.
++	new_params->slope = slope;
++	new_params->large_sum_delay = slope;
++	new_params->large_sum_bsize = 1024; /* Corresponds to 1 KiB */
++
++	lm_reset_pcpu_buckets(model);
++
++	rcu_assign_pointer(model->params, new_params);
++	spin_unlock_irqrestore(&model->update_lock, flags);
++
++	kfree_rcu(old_params, rcu);
++}
++
++// Define sysfs attributes for operation types
++#define SYSFS_OPTYPE_DECL(name, optype) \
++static ssize_t adios_lat_model_##name##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	struct latency_model *model = &ad->latency_model[optype]; \
++	struct latency_model_params *params; \
++	ssize_t len = 0; \
++	u64 base, slope; \
++	rcu_read_lock(); \
++	params = rcu_dereference(model->params); \
++	base = params->base; \
++	slope = params->slope; \
++	rcu_read_unlock(); \
++	len += sprintf(page,       "base : %llu ns\n", base); \
++	len += sprintf(page + len, "slope: %llu ns/KiB\n", slope); \
++	return len; \
++} \
++static ssize_t adios_lat_model_##name##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	struct adios_data *ad = e->elevator_data; \
++	struct latency_model *model = &ad->latency_model[optype]; \
++	u64 base, slope; \
++	int ret; \
++	ret = sscanf(page, "%llu %llu", &base, &slope); \
++	if (ret != 2) \
++		return -EINVAL; \
++	sideload_latency_model(model, base, slope); \
++	reset_buckets(ad->aggr_buckets); \
++	return count; \
++} \
++static ssize_t adios_lat_target_##name##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	return sprintf(page, "%llu\n", ad->latency_target[optype]); \
++} \
++static ssize_t adios_lat_target_##name##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	struct adios_data *ad = e->elevator_data; \
++	unsigned long nsec; \
++	int ret; \
++	ret = kstrtoul(page, 10, &nsec); \
++	if (ret) \
++		return ret; \
++	sideload_latency_model(&ad->latency_model[optype], 0, 0); \
++	ad->latency_target[optype] = nsec; \
++	return count; \
++} \
++static ssize_t adios_batch_limit_##name##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	return sprintf(page, "%u\n", ad->batch_limit[optype]); \
++} \
++static ssize_t adios_batch_limit_##name##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	unsigned long max_batch; \
++	int ret; \
++	ret = kstrtoul(page, 10, &max_batch); \
++	if (ret || max_batch == 0) \
++		return -EINVAL; \
++	struct adios_data *ad = e->elevator_data; \
++	ad->batch_limit[optype] = max_batch; \
++	return count; \
++}
++
++SYSFS_OPTYPE_DECL(read, ADIOS_READ);
++SYSFS_OPTYPE_DECL(write, ADIOS_WRITE);
++SYSFS_OPTYPE_DECL(discard, ADIOS_DISCARD);
++
++// Show the maximum batch size actually achieved for each operation type
++static ssize_t adios_batch_actual_max_show(
++		struct elevator_queue *e, char *page) {
++	struct adios_data *ad = e->elevator_data;
++	u32 total_count, read_count, write_count, discard_count;
++
++	total_count = ad->batch_actual_max_total;
++	read_count = ad->batch_actual_max_size[ADIOS_READ];
++	write_count = ad->batch_actual_max_size[ADIOS_WRITE];
++	discard_count = ad->batch_actual_max_size[ADIOS_DISCARD];
++
++	return sprintf(page,
++		"Total  : %u\nDiscard: %u\nRead   : %u\nWrite  : %u\n",
++		total_count, discard_count, read_count, write_count);
++}
++
++#define SYSFS_ULL_DECL(field, min_val, max_val) \
++static ssize_t adios_##field##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	return sprintf(page, "%llu\n", ad->field); \
++} \
++static ssize_t adios_##field##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	struct adios_data *ad = e->elevator_data; \
++	unsigned long val; \
++	int ret; \
++	ret = kstrtoul(page, 10, &val); \
++	if (ret || val < (min_val) || val > (max_val)) \
++		return -EINVAL; \
++	ad->field = val; \
++	return count; \
++}
++
++SYSFS_ULL_DECL(global_latency_window, 0, ULLONG_MAX)
++SYSFS_ULL_DECL(compliance_flags, 0, ULLONG_MAX)
++
++#define SYSFS_INT_DECL(field, min_val, max_val) \
++static ssize_t adios_##field##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	return sprintf(page, "%d\n", ad->field); \
++} \
++static ssize_t adios_##field##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	struct adios_data *ad = e->elevator_data; \
++	int val; \
++	int ret; \
++	ret = kstrtoint(page, 10, &val); \
++	if (ret || val < (min_val) || val > (max_val)) \
++		return -EINVAL; \
++	ad->field = val; \
++	return count; \
++}
++
++SYSFS_INT_DECL(bq_refill_below_ratio, 0, 100)
++SYSFS_INT_DECL(lat_model_latency_limit, 0, 2*NSEC_PER_SEC)
++SYSFS_INT_DECL(batch_order, ADIOS_BO_OPTYPE, !!ad->is_rotational)
++
++// Show the read priority
++static ssize_t adios_read_priority_show(
++		struct elevator_queue *e, char *page) {
++	struct adios_data *ad = e->elevator_data;
++	return sprintf(page, "%d\n", ad->dl_prio[0]);
++}
++
++// Set the read priority
++static ssize_t adios_read_priority_store(
++		struct elevator_queue *e, const char *page, size_t count) {
++	struct adios_data *ad = e->elevator_data;
++	int prio;
++	int ret;
++
++	ret = kstrtoint(page, 10, &prio);
++	if (ret || prio < -20 || prio > 19)
++		return -EINVAL;
++
++	guard(spinlock_irqsave)(&ad->lock);
++	ad->dl_prio[0] = prio;
++	ad->dl_bias = 0;
++
++	return count;
++}
++
++// Reset batch queue statistics
++static ssize_t adios_reset_bq_stats_store(
++		struct elevator_queue *e, const char *page, size_t count) {
++	struct adios_data *ad = e->elevator_data;
++	unsigned long val;
++	int ret;
++
++	ret = kstrtoul(page, 10, &val);
++	if (ret || val != 1)
++		return -EINVAL;
++
++	for (u8 i = 0; i < ADIOS_OPTYPES; i++)
++		ad->batch_actual_max_size[i] = 0;
++
++	ad->batch_actual_max_total = 0;
++
++	return count;
++}
++
++// Reset the latency model parameters or load them from user input
++static ssize_t adios_reset_lat_model_store(
++		struct elevator_queue *e, const char *page, size_t count)
++{
++	struct adios_data *ad = e->elevator_data;
++	struct latency_model *model;
++	int ret;
++
++	/*
++	 * Differentiate between two modes based on input format:
++	 * 1. "1": Fully reset the model (backward compatibility).
++	 * 2. "R_base R_slope W_base W_slope D_base D_slope": Load values.
++	 */
++	if (!strchr(page, ' ')) {
++		// Mode 1: Full reset.
++		unsigned long val;
++
++		ret = kstrtoul(page, 10, &val);
++		if (ret || val != 1)
++			return -EINVAL;
++
++		for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
++			model = &ad->latency_model[i];
++			sideload_latency_model(model, 0, 0);
++		}
++	} else {
++		// Mode 2: Load initial values for all latency models.
++		u64 params[3][2]; /* 0:base, 1:slope for R, W, D */
++
++		ret = sscanf(page, "%llu %llu %llu %llu %llu %llu",
++			&params[ADIOS_READ   ][0], &params[ADIOS_READ   ][1],
++			&params[ADIOS_WRITE  ][0], &params[ADIOS_WRITE  ][1],
++			&params[ADIOS_DISCARD][0], &params[ADIOS_DISCARD][1]);
++
++		if (ret != 6)
++			return -EINVAL;
++
++		for (u8 i = ADIOS_READ; i <= ADIOS_DISCARD; i++) {
++			model = &ad->latency_model[i];
++			sideload_latency_model(model, params[i][0], params[i][1]);
++		}
++	}
++	reset_buckets(ad->aggr_buckets);
++
++	return count;
++}
++
++// Show the ADIOS version
++static ssize_t adios_version_show(struct elevator_queue *e, char *page) {
++	return sprintf(page, "%s\n", ADIOS_VERSION);
++}
++
++// Define sysfs attributes for dynamic thresholds
++#define SHRINK_THRESHOLD_ATTR_RW(name, model_field, min_value, max_value) \
++static ssize_t adios_shrink_##name##_store( \
++		struct elevator_queue *e, const char *page, size_t count) { \
++	struct adios_data *ad = e->elevator_data; \
++	unsigned long val; \
++	int ret; \
++	ret = kstrtoul(page, 10, &val); \
++	if (ret || val < min_value || val > max_value) \
++		return -EINVAL; \
++	for (u8 i = 0; i < ADIOS_OPTYPES; i++) { \
++		struct latency_model *model = &ad->latency_model[i]; \
++		unsigned long flags; \
++		spin_lock_irqsave(&model->update_lock, flags); \
++		model->model_field = val; \
++		spin_unlock_irqrestore(&model->update_lock, flags); \
++	} \
++	return count; \
++} \
++static ssize_t adios_shrink_##name##_show( \
++		struct elevator_queue *e, char *page) { \
++	struct adios_data *ad = e->elevator_data; \
++	u32 val = 0; \
++	unsigned long flags; \
++	struct latency_model *model = &ad->latency_model[0]; \
++	spin_lock_irqsave(&model->update_lock, flags); \
++	val = model->model_field; \
++	spin_unlock_irqrestore(&model->update_lock, flags); \
++	return sprintf(page, "%u\n", val); \
++}
++
++SHRINK_THRESHOLD_ATTR_RW(at_kreqs,  lm_shrink_at_kreqs,  1, 100000)
++SHRINK_THRESHOLD_ATTR_RW(at_gbytes, lm_shrink_at_gbytes, 1,   1000)
++SHRINK_THRESHOLD_ATTR_RW(resist,    lm_shrink_resist,    1,      3)
++
++// Define sysfs attributes
++#define AD_ATTR(name, show_func, store_func) \
++	__ATTR(name, 0644, show_func, store_func)
++#define AD_ATTR_RW(name) \
++	__ATTR(name, 0644, adios_##name##_show, adios_##name##_store)
++#define AD_ATTR_RO(name) \
++	__ATTR(name, 0444, adios_##name##_show, NULL)
++#define AD_ATTR_WO(name) \
++	__ATTR(name, 0200, NULL, adios_##name##_store)
++
++// Define sysfs attributes for ADIOS scheduler
++static struct elv_fs_entry adios_sched_attrs[] = {
++	AD_ATTR_RO(batch_actual_max),
++	AD_ATTR_RW(bq_refill_below_ratio),
++	AD_ATTR_RW(global_latency_window),
++	AD_ATTR_RW(lat_model_latency_limit),
++	AD_ATTR_RW(batch_order),
++	AD_ATTR_RW(compliance_flags),
++
++	AD_ATTR_RW(batch_limit_read),
++	AD_ATTR_RW(batch_limit_write),
++	AD_ATTR_RW(batch_limit_discard),
++
++	AD_ATTR_RW(lat_model_read),
++	AD_ATTR_RW(lat_model_write),
++	AD_ATTR_RW(lat_model_discard),
++
++	AD_ATTR_RW(lat_target_read),
++	AD_ATTR_RW(lat_target_write),
++	AD_ATTR_RW(lat_target_discard),
++
++	AD_ATTR_RW(shrink_at_kreqs),
++	AD_ATTR_RW(shrink_at_gbytes),
++	AD_ATTR_RW(shrink_resist),
++
++	AD_ATTR_RW(read_priority),
++
++	AD_ATTR_WO(reset_bq_stats),
++	AD_ATTR_WO(reset_lat_model),
++	AD_ATTR(adios_version, adios_version_show, NULL),
++
++	__ATTR_NULL
++};
++
++// Define the ADIOS scheduler type
++static struct elevator_type mq_adios = {
++	.ops = {
++		.next_request		= elv_rb_latter_request,
++		.former_request		= elv_rb_former_request,
++		.limit_depth		= adios_limit_depth,
++		.depth_updated		= adios_depth_updated,
++		.request_merged		= adios_request_merged,
++		.requests_merged	= adios_merged_requests,
++		.bio_merge			= adios_bio_merge,
++		.insert_requests	= adios_insert_requests,
++		.prepare_request	= adios_prepare_request,
++		.dispatch_request	= adios_dispatch_request,
++		.completed_request	= adios_completed_request,
++		.finish_request		= adios_finish_request,
++		.has_work			= adios_has_work,
++		.init_hctx			= adios_init_hctx,
++		.init_sched			= adios_init_sched,
++		.exit_sched			= adios_exit_sched,
++	},
++	.elevator_attrs = adios_sched_attrs,
++	.elevator_name = "adios",
++	.elevator_owner = THIS_MODULE,
++};
++MODULE_ALIAS("mq-adios-iosched");
++
++#define ADIOS_PROGNAME "Adaptive Deadline I/O Scheduler"
++#define ADIOS_AUTHOR   "Masahito Suzuki"
++
++// Initialize the ADIOS scheduler module
++static int __init adios_init(void) {
++	printk(KERN_INFO "%s %s by %s\n",
++		ADIOS_PROGNAME, ADIOS_VERSION, ADIOS_AUTHOR);
++	return elv_register(&mq_adios);
++}
++
++// Exit the ADIOS scheduler module
++static void __exit adios_exit(void) {
++	elv_unregister(&mq_adios);
++}
++
++module_init(adios_init);
++module_exit(adios_exit);
++
++MODULE_AUTHOR(ADIOS_AUTHOR);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION(ADIOS_PROGNAME);
+\ No newline at end of file
+diff --git a/block/elevator.c b/block/elevator.c
+index 5914d8d06c5e..789ac3742104 100644
+--- a/block/elevator.c
++++ b/block/elevator.c
+@@ -564,11 +564,16 @@ static struct elevator_type *elevator_get_default(struct request_queue *q)
+ 	if (q->tag_set->flags & BLK_MQ_F_NO_SCHED_BY_DEFAULT)
+ 		return NULL;
+ 
++#ifdef CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
++	return elevator_find_get("adios");
++#else // !CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
++
+ 	if (q->nr_hw_queues != 1 &&
+ 	    !blk_mq_is_shared_tags(q->tag_set->flags))
+ 		return NULL;
+ 
+ 	return elevator_find_get("mq-deadline");
++#endif // !CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
+ }
+ 
+ /*
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 165083d21706..51e3fe4200ee 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -1231,6 +1231,22 @@ config CRYPTO_LZ4
+ 
+ 	  See https://github.com/lz4/lz4 for further information.
+ 
++config CRYPTO_LZ4K
++	tristate "LZ4K compression algorithm"
++	select CRYPTO_ALGAPI
++	select LZ4K_COMPRESS
++	select LZ4K_DECOMPRESS
++	help
++	  This is the LZ4K algorithm.
++
++config CRYPTO_LZ4KD
++	tristate "LZ4KD compression algorithm"
++	select CRYPTO_ALGAPI
++	select LZ4KD_COMPRESS
++	select LZ4KD_DECOMPRESS
++	help
++	  This is the LZ4KD algorithm.
++
+ config CRYPTO_LZ4HC
+ 	tristate "LZ4HC"
+ 	select CRYPTO_ALGAPI
+diff --git a/crypto/Makefile b/crypto/Makefile
+index 3ecfaf515823..4bf71ded3ad6 100644
+--- a/crypto/Makefile
++++ b/crypto/Makefile
+@@ -157,7 +157,9 @@ obj-$(CONFIG_CRYPTO_CRC64_ROCKSOFT) += crc64_rocksoft_generic.o
+ obj-$(CONFIG_CRYPTO_AUTHENC) += authenc.o authencesn.o
+ obj-$(CONFIG_CRYPTO_LZO) += lzo.o lzo-rle.o
+ obj-$(CONFIG_CRYPTO_LZ4) += lz4.o
++obj-$(CONFIG_CRYPTO_LZ4K) += lz4k.o
+ obj-$(CONFIG_CRYPTO_LZ4HC) += lz4hc.o
++obj-$(CONFIG_CRYPTO_LZ4KD) += lz4kd.o
+ obj-$(CONFIG_CRYPTO_XXHASH) += xxhash_generic.o
+ obj-$(CONFIG_CRYPTO_842) += 842.o
+ obj-$(CONFIG_CRYPTO_RNG2) += rng.o
+diff --git a/crypto/lz4k.c b/crypto/lz4k.c
+new file mode 100644
+index 000000000000..8fd761f96e2e
+--- /dev/null
++++ b/crypto/lz4k.c
+@@ -0,0 +1,95 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2012-2020. All rights reserved.
++ * Description: LZ4K compression algorithm for ZRAM
++ * Author: Arkhipov Denis arkhipov.denis@huawei.com
++ * Create: 2020-03-25
++ */
++
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/crypto.h>
++#include <linux/vmalloc.h>
++#include <linux/lz4k.h>
++#include <crypto/algapi.h>
++#include <crypto/internal/scompress.h>
++
++
++struct lz4k_ctx {
++	void *lz4k_comp_mem;
++};
++
++static int lz4k_init(struct crypto_tfm *tfm)
++{
++	struct lz4k_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	ctx->lz4k_comp_mem = vmalloc(lz4k_encode_state_bytes_min());
++	if (!ctx->lz4k_comp_mem)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void lz4k_exit(struct crypto_tfm *tfm)
++{
++	struct lz4k_ctx *ctx = crypto_tfm_ctx(tfm);
++	vfree(ctx->lz4k_comp_mem);
++}
++
++static int lz4k_compress_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned int slen, u8 *dst, unsigned int *dlen)
++{
++	struct lz4k_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	ret = lz4k_encode(ctx->lz4k_comp_mem, src, dst, slen, *dlen, 0);
++
++	if (ret < 0) {
++		return -EINVAL;
++	}
++
++	if (ret)
++		*dlen = ret;
++
++	return 0;
++}
++
++static int lz4k_decompress_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned int slen, u8 *dst, unsigned int *dlen)
++{
++	int ret;
++
++	ret = lz4k_decode(src, dst, slen, *dlen);
++
++	if (ret <= 0)
++		return -EINVAL;
++	*dlen = ret;
++	return 0;
++}
++
++static struct crypto_alg alg_lz4k = {
++	.cra_name		= "lz4k",
++	.cra_driver_name	= "lz4k-generic",
++	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
++	.cra_ctxsize		= sizeof(struct lz4k_ctx),
++	.cra_module		= THIS_MODULE,
++	.cra_init		= lz4k_init,
++	.cra_exit		= lz4k_exit,
++	.cra_u			= { .compress = {
++	.coa_compress		= lz4k_compress_crypto,
++	.coa_decompress		= lz4k_decompress_crypto } }
++};
++
++static int __init lz4k_mod_init(void)
++{
++	return crypto_register_alg(&alg_lz4k);
++}
++
++static void __exit lz4k_mod_fini(void)
++{
++	crypto_unregister_alg(&alg_lz4k);
++}
++
++subsys_initcall(lz4k_mod_init);
++module_exit(lz4k_mod_fini);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("LZ4K Compression Algorithm");
++MODULE_ALIAS_CRYPTO("lz4k");
+diff --git a/crypto/lz4kd.c b/crypto/lz4kd.c
+new file mode 100644
+index 000000000000..2f0ce0d6b202
+--- /dev/null
++++ b/crypto/lz4kd.c
+@@ -0,0 +1,136 @@
++/*
++ * Cryptographic API.
++ *
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4KD compression algorithm for ZRAM
++ */
++
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/crypto.h>
++#include <linux/vmalloc.h>
++#include <linux/lz4kd.h>
++#include <crypto/algapi.h>
++#include <crypto/internal/scompress.h>
++
++
++struct lz4kd_ctx {
++	void *lz4kd_comp_mem;
++};
++
++static int lz4kd_init(struct crypto_tfm *tfm)
++{
++	struct lz4kd_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	ctx->lz4kd_comp_mem = vmalloc(lz4kd_encode_state_bytes_min());
++	if (!ctx->lz4kd_comp_mem)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void lz4kd_exit(struct crypto_tfm *tfm)
++{
++	struct lz4kd_ctx *ctx = crypto_tfm_ctx(tfm);
++	vfree(ctx->lz4kd_comp_mem);
++}
++
++static int lz4kd_compress_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned int slen, u8 *dst,
++				unsigned int *dlen)
++{
++	struct lz4kd_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret = 0;
++
++	ret = lz4kd_encode(ctx->lz4kd_comp_mem, src, dst, slen, *dlen, 0);
++	if (ret < 0)
++		return -EINVAL;
++
++	if (ret)
++		*dlen = ret;
++
++	return 0;
++}
++
++static int lz4kd_decompress_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned int slen, u8 *dst,
++				unsigned int *dlen)
++{
++	int ret = 0;
++
++	ret = lz4kd_decode(src, dst, slen, *dlen);
++	if (ret <= 0)
++		return -EINVAL;
++	*dlen = ret;
++	return 0;
++}
++
++#ifdef CONFIG_CRYPTO_DELTA
++static int lz4kd_compress_delta_crypto(struct crypto_tfm *tfm, const u8 *src0, const u8 *src,
++				unsigned int slen, u8 *dst, unsigned int *dlen, unsigned int out_max)
++{
++	struct lz4kd_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret = 0;
++
++	ret = lz4kd_encode_delta(ctx->lz4kd_comp_mem, src0, src, dst, slen, *dlen, out_max);
++	if (ret < 0)
++		return -EINVAL;
++
++	if (ret)
++		*dlen = ret;
++
++	return 0;
++}
++
++static int lz4kd_decompress_delta_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned int slen,
++				const u8 *dst0,	u8 *dst, unsigned int *dlen)
++{
++	int ret = 0;
++
++	ret = lz4kd_decode_delta(src, dst0, dst, slen, *dlen);
++	if (ret <= 0)
++		return -EINVAL;
++	*dlen = ret;
++	return 0;
++}
++#endif
++
++static struct crypto_alg alg_lz4kd = {
++	.cra_name		= "lz4kd",
++	.cra_driver_name	= "lz4kd-generic",
++#ifdef CONFIG_CRYPTO_DELTA
++	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS | CRYPTO_ALG_EXT_PROP_DELTA,
++#else
++	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
++#endif
++	.cra_ctxsize		= sizeof(struct lz4kd_ctx),
++	.cra_module		= THIS_MODULE,
++	.cra_init		= lz4kd_init,
++	.cra_exit		= lz4kd_exit,
++	.cra_u			= {
++	.compress = {
++			.coa_compress    = lz4kd_compress_crypto,
++			.coa_decompress  = lz4kd_decompress_crypto
++#ifdef CONFIG_CRYPTO_DELTA
++,
++			.coa_compress_delta = lz4kd_compress_delta_crypto,
++			.coa_decompress_delta = lz4kd_decompress_delta_crypto
++#endif
++		}
++	}
++};
++
++static int __init lz4kd_mod_init(void)
++{
++	return crypto_register_alg(&alg_lz4kd);
++}
++
++static void __exit lz4kd_mod_fini(void)
++{
++	crypto_unregister_alg(&alg_lz4kd);
++}
++
++module_init(lz4kd_mod_init);
++module_exit(lz4kd_mod_fini);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("LZ4KD Compression Algorithm");
++MODULE_ALIAS_CRYPTO("lz4kd");
+diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
+index 4255d8a70776..0f699498b237 100644
+--- a/drivers/block/zram/Kconfig
++++ b/drivers/block/zram/Kconfig
+@@ -26,6 +26,18 @@ config ZRAM_BACKEND_LZ4HC
+ 	select LZ4HC_COMPRESS
+ 	select LZ4_DECOMPRESS
+ 
++config ZRAM_BACKEND_LZ4K
++	bool "lz4k compression support"
++	depends on ZRAM
++	select LZ4_COMPRESS
++	select LZ4_DECOMPRESS
++
++config ZRAM_BACKEND_LZ4KD
++	bool "lz4kd compression support"
++	depends on ZRAM
++	select LZ4_COMPRESS
++	select LZ4_DECOMPRESS
++
+ config ZRAM_BACKEND_ZSTD
+ 	bool "zstd compression support"
+ 	depends on ZRAM
+@@ -48,7 +60,7 @@ config ZRAM_BACKEND_FORCE_LZO
+ 	depends on ZRAM
+ 	def_bool !ZRAM_BACKEND_LZ4 && !ZRAM_BACKEND_LZ4HC && \
+ 		!ZRAM_BACKEND_ZSTD && !ZRAM_BACKEND_DEFLATE && \
+-		!ZRAM_BACKEND_842
++		!ZRAM_BACKEND_842 && !ZRAM_BACKEND_LZ4K && !ZRAM_BACKEND_LZ4KD
+ 
+ config ZRAM_BACKEND_LZO
+ 	bool "lzo and lzo-rle compression support" if !ZRAM_BACKEND_FORCE_LZO
+@@ -59,7 +71,7 @@ config ZRAM_BACKEND_LZO
+ 
+ choice
+ 	prompt "Default zram compressor"
+-	default ZRAM_DEF_COMP_LZORLE
++	default ZRAM_DEF_COMP_LZ4KD
+ 	depends on ZRAM
+ 
+ config ZRAM_DEF_COMP_LZORLE
+@@ -78,6 +90,14 @@ config ZRAM_DEF_COMP_LZ4HC
+ 	bool "lz4hc"
+ 	depends on ZRAM_BACKEND_LZ4HC
+ 
++config ZRAM_DEF_COMP_LZ4K
++	bool "lz4k"
++	depends on CRYPTO_LZ4K
++
++config ZRAM_DEF_COMP_LZ4KD
++	bool "lz4kd"
++	depends on CRYPTO_LZ4KD
++
+ config ZRAM_DEF_COMP_ZSTD
+ 	bool "zstd"
+ 	depends on ZRAM_BACKEND_ZSTD
+@@ -99,6 +119,8 @@ config ZRAM_DEF_COMP
+ 	default "lzo" if ZRAM_DEF_COMP_LZO
+ 	default "lz4" if ZRAM_DEF_COMP_LZ4
+ 	default "lz4hc" if ZRAM_DEF_COMP_LZ4HC
++	default "lz4k" if ZRAM_DEF_COMP_LZ4K
++	default "lz4kd" if ZRAM_DEF_COMP_LZ4KD
+ 	default "zstd" if ZRAM_DEF_COMP_ZSTD
+ 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
+ 	default "842" if ZRAM_DEF_COMP_842
+diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
+index 8465855c316c..3811ee89cca7 100644
+--- a/drivers/block/zram/Makefile
++++ b/drivers/block/zram/Makefile
+@@ -5,6 +5,9 @@ zram-y	:=	zcomp.o zram_drv.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZO)		+= backend_lzorle.o backend_lzo.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZ4)		+= backend_lz4.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZ4HC)	+= backend_lz4hc.o
++ifneq ($(CONFIG_ZRAM_BACKEND_LZ4K)$(CONFIG_ZRAM_BACKEND_LZ4KD),)
++	zram-y += backend_lz4kd.o
++endif
+ zram-$(CONFIG_ZRAM_BACKEND_ZSTD)	+= backend_zstd.o
+ zram-$(CONFIG_ZRAM_BACKEND_DEFLATE)	+= backend_deflate.o
+ zram-$(CONFIG_ZRAM_BACKEND_842)		+= backend_842.o
+diff --git a/drivers/block/zram/backend_lz4kd.c b/drivers/block/zram/backend_lz4kd.c
+new file mode 100644
+index 000000000000..2fa6d387545f
+--- /dev/null
++++ b/drivers/block/zram/backend_lz4kd.c
+@@ -0,0 +1,147 @@
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/module.h>
++
++#include <linux/lz4.h>
++
++#include "backend_lz4kd.h"
++
++#define LZ4K_ACCELERATION	3
++#define LZ4KD_ACCELERATION	5
++
++struct lz4k_ctx {
++	void *mem;
++};
++
++/* 参数设置与释放 */
++static void lz4k_release_params(struct zcomp_params *params)
++{
++}
++
++static int lz4k_setup_params(struct zcomp_params *params)
++{
++	if (params->level == ZCOMP_PARAM_NO_LEVEL)
++		params->level = 0;
++	return 0;
++}
++
++static void lz4k_destroy(struct zcomp_ctx *ctx)
++{
++	struct lz4k_ctx *zctx = ctx->context;
++
++	if (!zctx)
++		return;
++
++	vfree(zctx->mem);
++	kfree(zctx);
++}
++
++static int lz4k_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
++{
++	struct lz4k_ctx *zctx;
++
++	zctx = kzalloc(sizeof(*zctx), GFP_KERNEL);
++	if (!zctx)
++		return -ENOMEM;
++
++	ctx->context = zctx;
++
++	zctx->mem = vmalloc(LZ4_MEM_COMPRESS);
++	if (!zctx->mem)
++		goto error;
++
++	return 0;
++
++error:
++	lz4k_destroy(ctx);
++	return -ENOMEM;
++}
++
++/* ================= LZ4K Backend ================= */
++
++#ifdef CONFIG_ZRAM_BACKEND_LZ4K
++static int lz4k_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
++			struct zcomp_req *req)
++{
++	struct lz4k_ctx *zctx = ctx->context;
++	int ret;
++
++	ret = LZ4_compress_fast(req->src, req->dst, req->src_len,
++				req->dst_len, LZ4K_ACCELERATION, zctx->mem);
++	
++	if (!ret)
++		return -EINVAL;
++	
++	req->dst_len = ret;
++	return 0;
++}
++
++static int lz4k_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
++			  struct zcomp_req *req)
++{
++	int ret;
++
++	ret = LZ4_decompress_safe(req->src, req->dst, req->src_len,
++				  req->dst_len);
++	
++	if (ret < 0)
++		return -EINVAL;
++	
++	return 0;
++}
++
++const struct zcomp_ops backend_lz4k = {
++	.compress	= lz4k_compress,
++	.decompress	= lz4k_decompress,
++	.create_ctx	= lz4k_create,
++	.destroy_ctx	= lz4k_destroy,
++	.setup_params	= lz4k_setup_params,
++	.release_params	= lz4k_release_params,
++	.name		= "lz4k",
++};
++#endif
++
++/* ================= LZ4KD Backend ================= */
++
++#ifdef CONFIG_ZRAM_BACKEND_LZ4KD
++static int lz4kd_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
++			struct zcomp_req *req)
++{
++	struct lz4k_ctx *zctx = ctx->context;
++	int ret;
++
++	ret = LZ4_compress_fast(req->src, req->dst, req->src_len,
++				req->dst_len, LZ4KD_ACCELERATION, zctx->mem);
++	
++	if (!ret)
++		return -EINVAL;
++	
++	req->dst_len = ret;
++	return 0;
++}
++
++static int lz4kd_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
++			  struct zcomp_req *req)
++{
++	int ret;
++
++	ret = LZ4_decompress_safe(req->src, req->dst, req->src_len,
++				  req->dst_len);
++	
++	if (ret < 0)
++		return -EINVAL;
++	
++	return 0;
++}
++
++const struct zcomp_ops backend_lz4kd = {
++	.compress	= lz4kd_compress,
++	.decompress	= lz4kd_decompress,
++	.create_ctx	= lz4k_create,
++	.destroy_ctx	= lz4k_destroy,
++	.setup_params	= lz4k_setup_params,
++	.release_params	= lz4k_release_params,
++	.name		= "lz4kd",
++};
++#endif
+diff --git a/drivers/block/zram/backend_lz4kd.h b/drivers/block/zram/backend_lz4kd.h
+new file mode 100644
+index 000000000000..c3c2d59d4c65
+--- /dev/null
++++ b/drivers/block/zram/backend_lz4kd.h
+@@ -0,0 +1,14 @@
++#ifndef __BACKEND_LZ4KD_H__
++#define __BACKEND_LZ4KD_H__
++
++#include "zcomp.h"
++
++#ifdef CONFIG_ZRAM_BACKEND_LZ4K
++extern const struct zcomp_ops backend_lz4k;
++#endif
++
++#ifdef CONFIG_ZRAM_BACKEND_LZ4KD
++extern const struct zcomp_ops backend_lz4kd;
++#endif
++
++#endif /* __BACKEND_LZ4KD_H__ */
+diff --git a/drivers/block/zram/zcomp.c b/drivers/block/zram/zcomp.c
+index bb514403e305..1b3cc6702fd0 100644
+--- a/drivers/block/zram/zcomp.c
++++ b/drivers/block/zram/zcomp.c
+@@ -16,6 +16,7 @@
+ #include "backend_lzorle.h"
+ #include "backend_lz4.h"
+ #include "backend_lz4hc.h"
++#include "backend_lz4kd.h"
+ #include "backend_zstd.h"
+ #include "backend_deflate.h"
+ #include "backend_842.h"
+@@ -31,6 +32,12 @@ static const struct zcomp_ops *backends[] = {
+ #if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4HC)
+ 	&backend_lz4hc,
+ #endif
++#if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4K)
++	&backend_lz4k,
++#endif
++#if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4KD)
++	&backend_lz4kd,
++#endif
+ #if IS_ENABLED(CONFIG_ZRAM_BACKEND_ZSTD)
+ 	&backend_zstd,
+ #endif
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 49c32983c769..08718dbbc57e 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -1359,7 +1359,21 @@ static ssize_t comp_algorithm_store(struct device *dev,
+ 	struct zram *zram = dev_to_zram(dev);
+ 	int ret;
+ 
++#ifdef CONFIG_ZRAM_DEF_COMP_LZ4KD
++	/* map vendor init hardcoded "lz4" to lz4kd (default lz4kd build) */
++	{
++		char tmp[CRYPTO_MAX_ALG_NAME];
++		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
++		memcpy(tmp, buf, n);
++		tmp[n] = 0;
++		if (!strcmp(tmp, "lz4") || !strcmp(tmp, "lz4\n"))
++			ret = __comp_algorithm_store(zram, ZRAM_PRIMARY_COMP, "lz4kd\n");
++		else
++			ret = __comp_algorithm_store(zram, ZRAM_PRIMARY_COMP, buf);
++	}
++#else
+ 	ret = __comp_algorithm_store(zram, ZRAM_PRIMARY_COMP, buf);
++#endif
+ 	return ret ? ret : len;
+ }
+ 
+diff --git a/include/linux/lz4kd.h b/include/linux/lz4kd.h
+new file mode 100644
+index 000000000000..cef922d1e1d4
+--- /dev/null
++++ b/include/linux/lz4kd.h
+@@ -0,0 +1,326 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_H
++#define _LZ4KD_H
++
++/* file lz4kd.h
++  This file contains the platform-independent API of LZ-class
++  lossless codecs (compressors/decompressors) with complete
++  in-place documentation.  The documentation is formatted
++  in accordance with DOXYGEN mark-up format.  So, one can
++  generate proper documentation, e.g. in HTML format, using DOXYGEN.
++
++  Currently, LZ-class codecs, documented here, implement following
++  algorithms for lossless data compression/decompression:
++  \li "LZ" proprietary codec competing with LZ4 - lz4kd_encode(),
++  lz4kd_encode_delta(), lz4kd_decode(), lz4kd_decode_delta()
++
++  The LZ compressors accept any data as input and compress it
++  without loss to a smaller size if possible.
++  Compressed data produced by LZ compressor API lz4kd_encode*(),
++  can be decompressed only by lz4kd_decode() API documented below.\n
++  */
++
++/*
++  lz4kd_status defines simple set of status values returned by APIs
++ */
++typedef enum {
++	LZ4K_STATUS_INCOMPRESSIBLE =  0, /* !< Return when data is incompressible */
++	LZ4K_STATUS_FAILED         = -1, /* !< Return on general failure */
++	LZ4K_STATUS_READ_ERROR =     -2, /* !< Return when data reading failed */
++	LZ4K_STATUS_WRITE_ERROR =    -3  /* !< Return when data writing failed */
++} lz4kd_status;
++
++/*
++  lz4kd_Version() returns static unmutable string with algorithm version
++ */
++const char *lz4kd_version(void);
++
++/*
++  lz4kd_encode_state_bytes_min() returns number of bytes for state parameter,
++  supplied to lz4kd_encode(), lz4kd_encode_delta().
++  So, state should occupy at least lz4kd_encode_state_bytes_min() for mentioned
++  functions to work correctly.
++ */
++unsigned lz4kd_encode_state_bytes_min(void);
++
++/*
++  lz4kd_encode() encodes/compresses one input buffer at *in, places
++  result of encoding into one output buffer at *out if encoded data
++  size fits specified values of out_max and out_limit.
++  It returs size of encoded data in case of success or value<=0 otherwise.
++  The result of successful encoding is in proprietary format, that
++  is the encoded data can be decoded only by lz4kd_decode().
++
++  \return
++    \li positive value\n
++      if encoding was successful. The value returned is the size of encoded
++      (compressed) data always <=out_max.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for encoded (compressed) data.
++    \li 0 value\n
++      if encoded data size >= out_limit
++
++  \param[in] state
++    !=0, pointer to state buffer used internally by the function.  Size of
++    state in bytes should be at least lz4kd_encode_state_bytes_min().  The content
++    of state buffer will be changed during encoding.
++
++  \param[in] in
++    !=0, pointer to the input buffer to encode (compress).  The content of
++    the input buffer does not change during encoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of encoding
++    (compression).
++    If encoding is unsuccessful, e.g. out_max or out_limit are less than
++    needed for encoded data then content of out buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out
++
++  \param[in] out_limit
++    encoded data size soft limit in bytes. Due to performance reasons it is
++    not guaranteed that
++    lz4kd_encode will always detect that resulting encoded data size is
++    bigger than out_limit.
++    Hovewer, when reaching out_limit is detected, lz4kd_encode() returns
++    earlier and spares CPU cycles.  Caller code should recheck result
++    returned by lz4kd_encode() (value greater than 0) if it is really
++    less or equal than out_limit.
++    out_limit is ignored if it is equal to 0.
++ */
++int lz4kd_encode(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++int lz4kd_encode2(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++int lz4kd_encode_pattern(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++/*
++  lz4kd_encode_max_cr() encodes/compresses one input buffer at *in, places
++  result of encoding into one output buffer at *out if encoded data
++  size fits specified value of out_max.
++  It returs size of encoded data in case of success or value<=0 otherwise.
++  The result of successful encoding is in proprietary format, that
++  is the encoded data can be decoded only by lz4kd_decode().
++
++  \return
++    \li positive value\n
++      if encoding was successful. The value returned is the size of encoded
++      (compressed) data always <=out_max.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for encoded (compressed) data.
++
++  \param[in] state
++    !=0, pointer to state buffer used internally by the function.  Size of
++    state in bytes should be at least lz4kd_encode_state_bytes_min().  The content
++    of state buffer will be changed during encoding.
++
++  \param[in] in
++    !=0, pointer to the input buffer to encode (compress).  The content of
++    the input buffer does not change during encoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of encoding
++    (compression).
++    If encoding is unsuccessful, e.g. out_max is less than
++    needed for encoded data then content of out buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out
++
++  \param[in] out_limit
++    encoded data size soft limit in bytes. Due to performance reasons it is
++    not guaranteed that
++    lz4kd_encode will always detect that resulting encoded data size is
++    bigger than out_limit.
++    Hovewer, when reaching out_limit is detected, lz4kd_encode() returns
++    earlier and spares CPU cycles.  Caller code should recheck result
++    returned by lz4kd_encode() (value greater than 0) if it is really
++    less or equal than out_limit.
++    out_limit is ignored if it is equal to 0.
++ */
++int lz4kd_encode_max_cr(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++/*
++  lz4kd_encode_delta() encodes (compresses) data from one input buffer
++  using one reference buffer as dictionary and places the result of
++  compression into one output buffer.
++  The result of successful compression is in proprietary format, so
++  that compressed data can be decompressed only by lz4kd_decode_delta().
++  Reference/dictionary buffer and input buffer should be contiguous in
++  memory.
++
++  \return
++    \li positive value\n
++      if encoding was successful. The value returned is the size of encoded
++      (compressed) data.
++    \li non-positive value\n
++      if state==0||in0==0||in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for encoded (compressed) data.
++
++  \param[in] state
++    !=0, pointer to state buffer used internally by the function.  Size of
++    state in bytes should be at least lz4kd_encode_state_bytes_min().
++    The content of state buffer is zeroed at the beginning of
++    lz4kd_encode_delta().
++    The content of state will be changed during encoding.
++
++  \param[in] in0
++    !=0, pointer to the reference/dictionary input buffer that was used as
++    input to preceding call of lz4kd_encode().
++    The content of the reference/dictionary input buffer does not change
++    during encoding.
++
++  \param[in] in
++    !=0, pointer to the input buffer to encode (compress).  The input buffer
++    is compressed using content of the reference/dictionary input buffer at
++    in0. The content of the input buffer does not change during encoding.
++    The two buffers - at *in0 and at *in - should be contiguous in memory.
++    That is, the last byte of buffer at *in0 is located exactly before byte
++    at *in.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of encoding
++    (compression). If compression is unsuccessful then content of out
++    buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out.
++ */
++int lz4kd_encode_delta(
++	void *const state,
++	const void *const in0,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++/*
++  lz4kd_decode() decodes (decompresses) data from one input buffer and places
++  the result of decompression into one output buffer.  The encoded data in input
++  buffer should be in proprietary format, produced by lz4kd_encode()
++  or by lz4kd_encode_delta().
++
++  \return
++    \li positive value\n
++      if decoding was successful. The value returned is the size of decoded
++      (decompressed) data.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for decoded (decompressed) data or
++      if input encoded data format is corrupted.
++
++  \param[in] in
++    !=0, pointer to the input buffer to decode (decompress).  The content of
++    the input buffer does not change during decoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of decoding
++    (decompression). If decompression is unsuccessful then content of out
++    buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at out
++ */
++int lz4kd_decode(
++	const void *const in,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max);
++
++/*
++  lz4kd_decode_delta() decodes (decompresses) data from one input buffer
++  and places the result of decompression into one output buffer.  The
++  compressed data in input buffer should be in format, produced by
++  lz4kd_encode_delta().
++
++  Example sequence of calls for lz4kd_decode and lz4kd_decode_delta:
++//dictionary (1st) block
++    int result0=lz4kd_decode(in0, out0, in_max0, out_max0);
++//delta (2nd) block
++    int result1=lz4kd_decode_delta(in, out0, out, in_max, out_max);
++
++  \return
++    \li positive value\n
++      if decoding was successful. The value returned is the size of decoded
++      (decompressed) data.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for decoded (decompressed) data or
++      if input data format is corrupted.
++
++  \param[in] in
++    !=0, pointer to the input buffer to decode (decompress).  The content of
++    the input buffer does not change during decoding.
++
++  \param[in] out0
++    !=0, pointer to the dictionary input buffer that was used as in0 input to
++    lz4kd_encode_delta().  The content
++    of the dictionary input buffer does not change during decoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of decoding
++    (decompression). If decompression is unsuccessful then content of out
++    buffer may be arbitrary.
++    The two buffers - at *out0 and at *out - should be contiguous in memory.
++    That is, the last byte of buffer at *out0 is located exactly before byte
++    at *out.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out
++ */
++int lz4kd_decode_delta(
++	const void *in,
++	const void *const out0,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max);
++
++
++#endif /* _LZ4KD_H */
+diff --git a/lib/lz4k/Makefile b/lib/lz4k/Makefile
+new file mode 100644
+index 000000000000..6ea3578639d4
+--- /dev/null
++++ b/lib/lz4k/Makefile
+@@ -0,0 +1,2 @@
++obj-$(CONFIG_LZ4K_COMPRESS) += lz4k_encode.o
++obj-$(CONFIG_LZ4K_DECOMPRESS) += lz4k_decode.o
+\ No newline at end of file
+diff --git a/lib/lz4k/lz4k_decode.c b/lib/lz4k/lz4k_decode.c
+new file mode 100644
+index 000000000000..eff9c541c9a1
+--- /dev/null
++++ b/lib/lz4k/lz4k_decode.c
+@@ -0,0 +1,310 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2012-2020. All rights reserved.
++ * Description: LZ4K compression algorithm
++ * Author: Aleksei Romanovskii aleksei.romanovskii@huawei.com
++ * Created: 2020-03-25
++ */
++
++#if !defined(__KERNEL__)
++#include "lz4k.h"
++#else
++#include <linux/lz4k.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4k_private.h" /* types, etc */
++
++static const uint8_t *get_size(
++	uint_fast32_t *size,
++	const uint8_t *in_at,
++	const uint8_t *const in_end)
++{
++	uint_fast32_t u;
++	do {
++		if (unlikely(in_at >= in_end))
++			return NULL;
++		*size += (u = *(const uint8_t*)in_at);
++		++in_at;
++	} while (BYTE_MAX == u);
++	return in_at;
++} /* get_size */
++
++static int end_of_block(
++	const uint_fast32_t nr_bytes_max,
++	const uint_fast32_t r_bytes_max,
++	const uint8_t *const in_at,
++	const uint8_t *const in_end,
++	const uint8_t *const out,
++	const uint8_t *const out_at)
++{
++	if (!nr_bytes_max)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (r_bytes_max != REPEAT_MIN)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (in_at != in_end)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	return (int)(out_at - out);
++}
++
++enum {
++	NR_COPY_MIN = 16,
++	R_COPY_MIN = 16,
++	R_COPY_SAFE = R_COPY_MIN - 1,
++	R_COPY_SAFE_2X = (R_COPY_MIN << 1) - 1
++};
++
++static bool out_non_repeat(
++	const uint8_t **in_at,
++	uint8_t **out_at,
++	uint_fast32_t nr_bytes_max,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	const uint8_t *const in_copy_end = *in_at + nr_bytes_max;
++	uint8_t *const out_copy_end = *out_at + nr_bytes_max;
++	if (likely(nr_bytes_max <= NR_COPY_MIN)) {
++		if (likely(*in_at <= in_end - NR_COPY_MIN &&
++			   *out_at <= out_end - NR_COPY_MIN))
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++		else if (in_copy_end <= in_end && out_copy_end <= out_end)
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		else
++			return false;
++	} else { /* nr_bytes_max>NR_COPY_MIN */
++		if (likely(in_copy_end <= in_end - NR_COPY_MIN &&
++			   out_copy_end <= out_end - NR_COPY_MIN)) {
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++			copy_x_while_lt(*out_at + NR_COPY_MIN,
++					*in_at + NR_COPY_MIN,
++					out_copy_end, NR_COPY_MIN);
++		} else if (in_copy_end <= in_end && out_copy_end <= out_end) {
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		} else { /* in_copy_end > in_end || out_copy_end > out_end */
++			return false;
++		}
++	} /* if (nr_bytes_max <= NR_COPY_MIN) */
++	*in_at = in_copy_end;
++	*out_at = out_copy_end;
++	return true;
++} /* out_non_repeat */
++
++static void out_repeat_overlap(
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end)
++{ /* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
++	enum {
++		COPY_MIN = R_COPY_MIN >> 1,
++		OFFSET_LIMIT = COPY_MIN >> 1
++	};
++	m_copy(out_at, out_from, COPY_MIN);
++	out_at += offset;
++	if (offset <= OFFSET_LIMIT)
++		offset <<= 1;
++	do {
++		m_copy(out_at, out_from, COPY_MIN);
++		out_at += offset;
++		if (offset <= OFFSET_LIMIT)
++			offset <<= 1;
++	} while (out_at - out_from < R_COPY_MIN);
++	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
++} /* out_repeat_overlap */
++
++static bool out_repeat_slow(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end,
++	const uint8_t *const out_end)
++{
++	if (offset > 1 && out_copy_end <= out_end - R_COPY_SAFE_2X) {
++		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
++	} else {
++		if (unlikely(out_copy_end > out_end))
++			return false;
++		if (offset == 1) {
++			m_set(out_at, *out_from, r_bytes_max);
++		} else {
++			do
++				*out_at++ = *out_from++;
++			while (out_at < out_copy_end);
++		}
++	}
++	return true;
++}
++
++static int decode(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint8_t *in_at = in;
++	const uint8_t *const in_end_minus_x = in_end - TAG_BYTES_MAX;
++	uint8_t *out_at = out;
++	while (likely(in_at <= in_end_minus_x)) {
++		const uint_fast32_t utag = read4_at(in_at - 1) >> BYTE_BITS;
++		const uint_fast32_t offset = utag & mask(off_log2);
++		uint_fast32_t nr_bytes_max = utag >> (off_log2 + r_log2),
++			      r_bytes_max = ((utag >> off_log2) & mask(r_log2)) +
++					    REPEAT_MIN;
++		const uint8_t *out_from = 0;
++		uint8_t *out_copy_end = 0;
++		in_at += TAG_BYTES_MAX;
++		if (unlikely(nr_bytes_max == mask(nr_log2))) {
++			in_at = get_size(&nr_bytes_max, in_at, in_end);
++			if (in_at == NULL)
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		if (!out_non_repeat(&in_at, &out_at, nr_bytes_max, in_end, out_end))
++			return LZ4K_STATUS_FAILED;
++		if (unlikely(r_bytes_max == mask(r_log2) + REPEAT_MIN)) {
++			in_at = get_size(&r_bytes_max, in_at, in_end);
++			if (in_at == NULL)
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		out_from = out_at - offset;
++		if (unlikely(out_from < out0))
++			return LZ4K_STATUS_FAILED;
++		out_copy_end = out_at + r_bytes_max;
++		if (likely(offset >= R_COPY_MIN &&
++			   out_copy_end <= out_end - R_COPY_SAFE_2X)) {
++			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
++					       R_COPY_MIN);
++		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
++				  out_copy_end <= out_end - R_COPY_SAFE_2X)) {
++			m_copy(out_at, out_from, R_COPY_MIN);
++			out_at += offset;
++			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
++			/* faster than 2x */
++		} else if (likely(offset > 0)) {
++			if (!out_repeat_slow(r_bytes_max, offset, out_at, out_from,
++			     out_copy_end, out_end))
++				return LZ4K_STATUS_FAILED;
++		} else { /* offset == 0: EOB, last literal */
++			return end_of_block(nr_bytes_max, r_bytes_max, in_at,
++					    in_end, out, out_at);
++		}
++		out_at = out_copy_end;
++	} /* while (likely(in_at <= in_end_minus_x)) */
++	return in_at == in_end ? (int)(out_at - out) : LZ4K_STATUS_FAILED;
++} /* decode */
++
++static int decode4kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = 6
++	};
++	return decode(in, out0, out, in_end, out_end, NR_LOG2, BLOCK_4KB_LOG2);
++} /* decode4kb */
++
++static int decode8kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = 5
++	};
++	return decode(in, out0, out, in_end, out_end, NR_LOG2, BLOCK_8KB_LOG2);
++} /* decode8kb */
++
++static int decode16kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = 5
++	};
++	return decode(in, out0, out, in_end, out_end, NR_LOG2, BLOCK_16KB_LOG2);
++} /* decode16kb */
++
++static int decode32kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = 4
++	};
++	return decode(in, out0, out, in_end, out_end, NR_LOG2, BLOCK_32KB_LOG2);
++} /* decode32kb */
++
++static int decode64kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = 4
++	};
++	return decode(in, out0, out, in_end, out_end, NR_LOG2, BLOCK_64KB_LOG2);
++} /* decode64kb */
++
++inline static const void *u8_inc(const uint8_t *a)
++{
++	return a+1;
++}
++
++int lz4k_decode(
++	const void *in,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max)
++{
++	/* ++use volatile pointers to prevent compiler optimizations */
++	const uint8_t *volatile in_end = (const uint8_t*)in + in_max;
++	const uint8_t *volatile out_end = (uint8_t*)out + out_max;
++	uint8_t in_log2 = 0;
++	if (unlikely(in == NULL || out == NULL || in_max <= 4 || out_max <= 0))
++		return LZ4K_STATUS_FAILED;
++	in_log2 = (uint8_t)(BLOCK_4KB_LOG2 + *(const uint8_t*)in);
++	/* invalid buffer size or pointer overflow */
++	if (unlikely((const uint8_t*)in >= in_end || (uint8_t*)out >= out_end))
++		return LZ4K_STATUS_FAILED;
++	/* -- */
++	in = u8_inc((const uint8_t*)in);
++	--in_max;
++	if (in_log2 < BLOCK_8KB_LOG2)
++		return decode4kb((const uint8_t*)in, (uint8_t*)out,
++				 (uint8_t*)out, in_end, out_end);
++	if (in_log2 == BLOCK_8KB_LOG2)
++		return decode8kb((const uint8_t*)in, (uint8_t*)out,
++				 (uint8_t*)out, in_end, out_end);
++	if (in_log2 == BLOCK_16KB_LOG2)
++		return decode16kb((const uint8_t*)in, (uint8_t*)out,
++				  (uint8_t*)out, in_end, out_end);
++	if (in_log2 == BLOCK_32KB_LOG2)
++		return decode32kb((const uint8_t*)in, (uint8_t*)out,
++				  (uint8_t*)out, in_end, out_end);
++	if (in_log2 == BLOCK_64KB_LOG2)
++		return decode64kb((const uint8_t*)in, (uint8_t*)out,
++				  (uint8_t*)out, in_end, out_end);
++	return LZ4K_STATUS_FAILED;
++} /* lz4k_decode */
++/*lint -e580*/
++EXPORT_SYMBOL(lz4k_decode);
++/*lint +e580*/
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K decoder");
+diff --git a/lib/lz4k/lz4k_encode.c b/lib/lz4k/lz4k_encode.c
+new file mode 100644
+index 000000000000..eeb30d5fae86
+--- /dev/null
++++ b/lib/lz4k/lz4k_encode.c
+@@ -0,0 +1,545 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2012-2020. All rights reserved.
++ * Description: LZ4K compression algorithm
++ * Author: Aleksei Romanovskii aleksei.romanovskii@huawei.com
++ * Created: 2020-03-25
++ */
++
++#if !defined(__KERNEL__)
++#include "lz4k.h"
++#else
++#include <linux/lz4k.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4k_private.h"
++#include "lz4k_encode_private.h"
++
++static uint8_t *out_size_bytes(uint8_t *out_at, uint_fast32_t u)
++{
++	for (; unlikely(u >= BYTE_MAX); u -= BYTE_MAX)
++		*out_at++ = (uint8_t)BYTE_MAX;
++	*out_at++ = (uint8_t)u;
++	return out_at;
++} /* out_size_bytes */
++
++inline static uint8_t *out_utag_then_bytes_left(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	uint_fast32_t bytes_left)
++{
++	m_copy(out_at, &utag, TAG_BYTES_MAX);
++	return out_size_bytes(out_at + TAG_BYTES_MAX, bytes_left);
++}
++
++static int out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	const uint_fast32_t nr_mask = mask(nr_log2);
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint_fast32_t nr_bytes_max = u_32(in_end - nr0);
++	if (encoded_bytes_min(nr_log2, nr_bytes_max) > u_32(out_end - out_at))
++		return check_out ? LZ4K_STATUS_WRITE_ERROR :
++				   LZ4K_STATUS_INCOMPRESSIBLE;
++	if (nr_bytes_max < nr_mask) {
++		/* caller guarantees at least one nr-byte */
++		uint_fast32_t utag = (nr_bytes_max << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_max>=nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_max - nr_mask;
++		uint_fast32_t utag = (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_max<nr_mask) */
++	m_copy(out_at, nr0, nr_bytes_max);
++	return (int)(out_at + nr_bytes_max - out);
++} /* out_tail */
++
++int lz4k_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	return out_tail(out_at, out_end, out, nr0, in_end,
++			nr_log2, off_log2, check_out);
++}
++
++static uint8_t *out_non_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	const uint_fast32_t nr_bytes_max = u_32(r - nr0);
++	const uint_fast32_t nr_mask = mask(nr_log2),
++		r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	if (likely(nr_bytes_max < nr_mask)) {
++		if (unlikely(check_out &&
++		    TAG_BYTES_MAX + nr_bytes_max > u_32(out_end - out_at)))
++			return NULL;
++		utag |= (nr_bytes_max << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_max >= nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_max - nr_mask;
++		if (unlikely(check_out &&
++		    TAG_BYTES_MAX + size_bytes_count(bytes_left) + nr_bytes_max >
++		    u_32(out_end - out_at)))
++			return NULL;
++		utag |= (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_max<nr_mask) */
++	if (unlikely(check_out))
++		m_copy(out_at, nr0, nr_bytes_max);
++	else
++		copy_x_while_total(out_at, nr0, nr_bytes_max, NR_COPY_MIN);
++	out_at += nr_bytes_max;
++	return out_at;
++} /* out_non_repeat */
++
++uint8_t *lz4k_out_non_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	 return out_non_repeat(out_at, out_end, utag, nr0, r,
++				nr_log2, off_log2, check_out);
++}
++
++static uint8_t *out_r_bytes_left(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out) /* =false when
++out_max>=encoded_bytes_max(in_max), =true otherwise */
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	if (unlikely(r_bytes_max - REPEAT_MIN >= r_mask)) {
++		uint_fast32_t bytes_left = r_bytes_max - REPEAT_MIN - r_mask;
++		if (unlikely(check_out &&
++		    size_bytes_count(bytes_left) > u_32(out_end - out_at)))
++			return NULL;
++		out_at = out_size_bytes(out_at, bytes_left);
++	}
++	return out_at; /* SUCCESS: continue compression */
++} /* out_r_bytes_left */
++
++uint8_t *lz4k_out_r_bytes_left(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out)
++{
++	return out_r_bytes_left(out_at, out_end, r_bytes_max,
++				nr_log2, off_log2, check_out);
++}
++
++static uint8_t *out_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out) /* =false when
++out_max>=encoded_bytes_max(in_max), =true otherwise */
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	if (likely(r_bytes_max - REPEAT_MIN < r_mask)) {
++		if (unlikely(check_out && TAG_BYTES_MAX > u_32(out_end - out_at)))
++			return NULL;
++		utag |= ((r_bytes_max - REPEAT_MIN) << off_log2);
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else {
++		uint_fast32_t bytes_left = r_bytes_max - REPEAT_MIN - r_mask;
++		if (unlikely(check_out &&
++		    TAG_BYTES_MAX + size_bytes_count(bytes_left) >
++		    u_32(out_end - out_at)))
++			return NULL;
++		utag |= (r_mask << off_log2);
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	}
++	return out_at; /* SUCCESS: continue compression */
++} /* out_repeat */
++
++uint8_t *lz4k_out_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out)
++{
++	return out_repeat(out_at, out_end, utag, r_bytes_max,
++			  nr_log2, off_log2, check_out);
++}
++
++static const uint8_t *repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end)
++{
++	q += REPEAT_MIN;
++	r += REPEAT_MIN;
++	/* caller guarantees r+12<=in_end */
++	do {
++		const uint64_t x = read8_at(q) ^ read8_at(r);
++		if (x) {
++			const uint16_t ctz = (uint16_t)__builtin_ctzl(x);
++			return r + (ctz >> BYTE_BITS_LOG2);
++		}
++		/* some bytes differ:+ count of trailing 0-bits/bytes */
++		q += sizeof(uint64_t), r += sizeof(uint64_t);
++	} while (likely(r <= in_end_safe)); /* once, at input block end */
++	do {
++		if (*q != *r) return r;
++		++q;
++		++r;
++	} while (r < in_end);
++	return r;
++} /* repeat_end */
++
++const uint8_t *lz4k_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end)
++{
++	return repeat_end(q, r, in_end_safe, in_end);
++}
++
++enum {
++	HT_BYTES_LOG2 = HT_LOG2 + 1
++};
++
++inline unsigned encode_state_bytes_min(void)
++{
++	unsigned bytes_total = (1U << HT_BYTES_LOG2);
++	return bytes_total;
++} /* encode_state_bytes_min */
++
++#if !defined(LZ4K_DELTA) && !defined(LZ4K_MAX_CR)
++
++unsigned lz4k_encode_state_bytes_min(void)
++{
++	return encode_state_bytes_min();
++} /* lz4k_encode_state_bytes_min */
++/*lint -e580*/
++EXPORT_SYMBOL(lz4k_encode_state_bytes_min);
++/*lint +e580*/
++
++#endif /* !defined(LZ4K_DELTA) && !defined(LZ4K_MAX_CR) */
++
++/* CR increase order: +STEP, have OFFSETS, use _5b */
++/* *_6b to compete with LZ4 */
++inline static uint_fast32_t hash0_v(const uint64_t r, uint32_t shift)
++{
++	return hash64v_6b(r, shift);
++}
++
++inline static uint_fast32_t hash0(const uint8_t *r, uint32_t shift)
++{
++	return hash64_6b(r, shift);
++}
++
++/*
++ * Proof that 'r' increments are safe-NO pointer overflows are possible:
++ *
++ * While using STEP_LOG2=5, step_start=1<<STEP_LOG2 == 32 we increment s
++ * 32 times by 1, 32 times by 2, 32 times by 3, and so on:
++ * 32*1+32*2+32*3+...+32*31 == 32*SUM(1..31) == 32*((1+31)*15+16).
++ * So, we can safely increment s by at most 31 for input block size <=
++ * 1<<13 < 15872.
++ *
++ * More precisely, STEP_LIMIT == x for any input block  calculated as follows:
++ * 1<<off_log2 >= (1<<STEP_LOG2)*((x+1)(x-1)/2+x/2) ==>
++ * 1<<(off_log2-STEP_LOG2+1) >= x^2+x-1 ==>
++ * x^2+x-1-1<<(off_log2-STEP_LOG2+1) == 0, which is solved by standard
++ * method.
++ * To avoid overhead here conservative approximate value of x is calculated
++ * as average of two nearest square roots, see STEP_LIMIT above.
++ */
++
++enum {
++	STEP_LOG2 = 5 /* increase for better CR */
++};
++
++static int encode_any(
++	uint16_t *const ht0,
++	const uint8_t *const in0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	uint8_t *const out_end, /* ==out_limit for !check_out */
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out)
++{   /* caller guarantees off_log2 <=16 */
++	uint8_t *out_at = out;
++	const uint8_t *const in_end_safe = in_end - NR_COPY_MIN;
++	const uint8_t *r = in0;
++	const uint8_t *nr0 = r++;
++	uint_fast32_t step = 1 << STEP_LOG2;
++	for (;;) {
++		uint_fast32_t utag = 0;
++		const uint8_t *r_end = 0;
++		uint_fast32_t r_bytes_max = 0;
++		const uint8_t *const q = hashed(in0, ht0, hash0(r, HT_LOG2), r);
++		if (!equal4(q, r)) {
++			r += (++step >> STEP_LOG2);
++			if (unlikely(r > in_end_safe))
++				return out_tail(out_at, out_end, out, nr0, in_end,
++						nr_log2, off_log2, check_out);
++			continue;
++		}
++		utag = u_32(r - q);
++		r_end = repeat_end(q, r, in_end_safe, in_end);
++		r = repeat_start(q, r, nr0, in0);
++		r_bytes_max = u_32(r_end - r);
++		if (nr0 == r) {
++			out_at = out_repeat(out_at, out_end, utag, r_bytes_max,
++					    nr_log2, off_log2, check_out);
++		} else {
++			update_utag(r_bytes_max, &utag, nr_log2, off_log2);
++			out_at = out_non_repeat(out_at, out_end, utag, nr0, r,
++						nr_log2, off_log2, check_out);
++			if (unlikely(check_out && out_at == NULL))
++				return LZ4K_STATUS_WRITE_ERROR;
++			out_at = out_r_bytes_left(out_at, out_end, r_bytes_max,
++						  nr_log2, off_log2, check_out);
++		}
++		if (unlikely(check_out && out_at == NULL))
++			return LZ4K_STATUS_WRITE_ERROR;
++		nr0 = (r += r_bytes_max);
++		if (unlikely(r > in_end_safe))
++			return r == in_end ? (int)(out_at - out) :
++				out_tail(out_at, out_end, out, r, in_end,
++					 nr_log2, off_log2, check_out);
++		ht0[hash0(r - 1 - 1, HT_LOG2)] = (uint16_t)(r - 1 - 1 - in0);
++		step = 1 << STEP_LOG2;
++	} /* for */
++} /* encode_any */
++
++static int encode_fast(
++	uint16_t *const ht,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	uint8_t *const out_end, /* ==out_limit for !check_out */
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{ /* caller guarantees off_log2 <=16 */
++	return encode_any(ht, in, out, in_end, out_end, nr_log2, off_log2,
++		false); /* !check_out */
++} /* encode_fast */
++
++static int encode_slow(
++	uint16_t *const ht,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	uint8_t *const out_end, /* ==out_limit for !check_out */
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{ /* caller guarantees off_log2 <=16 */
++	return encode_any(ht, in, out, in_end, out_end, nr_log2, off_log2,
++		true); /* check_out */
++} /* encode_slow */
++
++static int encode4kb(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t out_limit)
++{
++	enum {
++		NR_LOG2 = 6
++	};
++	const int result = (encoded_bytes_max(NR_LOG2, in_max) > out_max) ?
++		encode_slow(state, in, out, in + in_max, out + out_max,
++			NR_LOG2, BLOCK_4KB_LOG2) :
++		encode_fast(state, in, out, in + in_max, out + out_limit,
++			NR_LOG2, BLOCK_4KB_LOG2);
++	return result <= 0 ? result : result + 1; /* +1 for in_log2 */
++}
++
++static int encode8kb(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t out_limit)
++{
++	enum {
++		NR_LOG2 = 5
++	};
++	const int result = (encoded_bytes_max(NR_LOG2, in_max) > out_max) ?
++		encode_slow(state, in, out, in + in_max, out + out_max,
++			NR_LOG2, BLOCK_8KB_LOG2) :
++		encode_fast(state, in, out, in + in_max, out + out_limit,
++			NR_LOG2, BLOCK_8KB_LOG2);
++	return result <= 0 ? result : result + 1; /* +1 for in_log2 */
++}
++
++static int encode16kb(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t out_limit)
++{
++	enum {
++		NR_LOG2 = 5
++	};
++	const int result = (encoded_bytes_max(NR_LOG2, in_max) > out_max) ?
++		encode_slow(state, in, out, in + in_max, out + out_max,
++			NR_LOG2, BLOCK_16KB_LOG2) :
++		encode_fast(state, in, out, in + in_max, out + out_limit,
++			NR_LOG2, BLOCK_16KB_LOG2);
++	return result <= 0 ? result : result + 1; /* +1 for in_log2 */
++}
++
++static int encode32kb(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t out_limit)
++{
++	enum {
++		NR_LOG2 = 4
++	};
++	const int result = (encoded_bytes_max(NR_LOG2, in_max) > out_max) ?
++		encode_slow(state, in, out, in + in_max, out + out_max,
++			NR_LOG2, BLOCK_32KB_LOG2) :
++		encode_fast(state, in, out, in + in_max, out + out_limit,
++			NR_LOG2, BLOCK_32KB_LOG2);
++	return result <= 0 ? result : result + 1; /* +1 for in_log2 */
++}
++
++static int encode64kb(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t out_limit)
++{
++	enum {
++		NR_LOG2 = 4
++	};
++	const int result = (encoded_bytes_max(NR_LOG2, in_max) > out_max) ?
++		encode_slow(state, in, out, in + in_max, out + out_max,
++			NR_LOG2, BLOCK_64KB_LOG2) :
++		encode_fast(state, in, out, in + in_max, out + out_limit,
++			NR_LOG2, BLOCK_64KB_LOG2);
++	return result <= 0 ? result : result + 1; /* +1 for in_log2 */
++}
++
++static int encode(
++	uint16_t *const state,
++	const uint8_t *const in,
++	uint8_t *out,
++	uint_fast32_t in_max,
++	uint_fast32_t out_max,
++	uint_fast32_t out_limit)
++{
++	const uint8_t in_log2 = (uint8_t)(most_significant_bit_of(
++		round_up_to_power_of2(in_max - REPEAT_MIN)));
++	m_set(state, 0, encode_state_bytes_min());
++	*out = in_log2 > BLOCK_4KB_LOG2 ? (uint8_t)(in_log2 - BLOCK_4KB_LOG2) : 0;
++	++out;
++	--out_max;
++	--out_limit;
++	if (in_log2 < BLOCK_8KB_LOG2)
++		return encode4kb(state, in, out, in_max, out_max, out_limit);
++	if (in_log2 == BLOCK_8KB_LOG2)
++		return encode8kb(state, in, out, in_max, out_max, out_limit);
++	if (in_log2 == BLOCK_16KB_LOG2)
++		return encode16kb(state, in, out, in_max, out_max, out_limit);
++	if (in_log2 == BLOCK_32KB_LOG2)
++		return encode32kb(state, in, out, in_max, out_max, out_limit);
++	if (in_log2 == BLOCK_64KB_LOG2)
++		return encode64kb(state, in, out, in_max, out_max, out_limit);
++	return LZ4K_STATUS_FAILED;
++}
++
++int lz4k_encode(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit)
++{
++	const unsigned gain_max = 64 > (in_max >> 6) ? 64 : (in_max >> 6);
++	const unsigned out_limit_min = in_max < out_max ? in_max : out_max;
++	const uint8_t *volatile in_end = (const uint8_t*)in + in_max;
++	const uint8_t *volatile out_end = (uint8_t*)out + out_max;
++	const void *volatile state_end =
++		(uint8_t*)state + encode_state_bytes_min();
++	if (unlikely(state == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in == NULL || out == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in_max <= gain_max))
++		return LZ4K_STATUS_INCOMPRESSIBLE;
++	if (unlikely(out_max <= gain_max)) /* need 1 byte for in_log2 */
++		return LZ4K_STATUS_FAILED;
++	/* ++use volatile pointers to prevent compiler optimizations */
++	if (unlikely((const uint8_t*)in >= in_end || (uint8_t*)out >= out_end))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(state >= state_end))
++		return LZ4K_STATUS_FAILED; /* pointer overflow */
++	if (!out_limit || out_limit >= out_limit_min)
++		out_limit = out_limit_min - gain_max;
++	return encode((uint16_t*)state, (const uint8_t*)in, (uint8_t*)out,
++		      in_max, out_max, out_limit);
++} /* lz4k_encode */
++/*lint -e580*/
++EXPORT_SYMBOL(lz4k_encode);
++/*lint +e580*/
++
++const char *lz4k_version(void)
++{
++	static const char *version = "2020.07.07";
++	return version;
++}
++/*lint -e580*/
++EXPORT_SYMBOL(lz4k_version);
++/*lint +e580*/
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K encoder");
+diff --git a/lib/lz4k/lz4k_encode_private.h b/lib/lz4k/lz4k_encode_private.h
+new file mode 100644
+index 000000000000..781b5f8f7be5
+--- /dev/null
++++ b/lib/lz4k/lz4k_encode_private.h
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2012-2020. All rights reserved.
++ * Description: LZ4K compression algorithm
++ * Author: Aleksei Romanovskii aleksei.romanovskii@huawei.com
++ * Created: 2020-03-25
++ */
++
++#ifndef _LZ4K_ENCODE_PRIVATE_H
++#define _LZ4K_ENCODE_PRIVATE_H
++
++#include "lz4k_private.h"
++
++/* <nrSize bytes for whole block>+<1 terminating 0 byte> */
++inline static uint_fast32_t size_bytes_count(uint_fast32_t u)
++{
++	return (u + BYTE_MAX - 1) / BYTE_MAX;
++}
++
++/* minimum encoded size for non-compressible data */
++inline static uint_fast32_t encoded_bytes_min(
++	uint_fast32_t nr_log2,
++	uint_fast32_t in_max)
++{
++	return in_max < mask(nr_log2) ?
++		TAG_BYTES_MAX + in_max :
++		TAG_BYTES_MAX + size_bytes_count(in_max - mask(nr_log2)) + in_max;
++}
++
++enum {
++	NR_COPY_LOG2 = 4,
++	NR_COPY_MIN = 1 << NR_COPY_LOG2
++};
++
++inline static uint_fast32_t u_32(int64_t i)
++{
++	return (uint_fast32_t)i;
++}
++
++/* maximum encoded size for non-comprressible data if "fast" encoder is used */
++inline static uint_fast32_t encoded_bytes_max(
++	uint_fast32_t nr_log2,
++	uint_fast32_t in_max)
++{
++	uint_fast32_t r = TAG_BYTES_MAX + (uint32_t)round_up_to_log2(in_max, NR_COPY_LOG2);
++	return in_max < mask(nr_log2) ? r : r + size_bytes_count(in_max - mask(nr_log2));
++}
++
++enum {
++	HT_LOG2 = 12
++};
++
++/*
++ * Compressed data format (where {} means 0 or more occurrences, [] means
++ * optional):
++ * <24bits tag: (off_log2 rOffset| r_log2 rSize|nr_log2 nrSize)>
++ * {<nrSize byte>}[<nr bytes>]{<rSize byte>}
++ * <rSize byte> and <nrSize byte> bytes are terminated by byte != 255
++ *
++ */
++
++inline static void  update_utag(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t *utag,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	*utag |= likely(r_bytes_max - REPEAT_MIN < r_mask) ?
++		 ((r_bytes_max - REPEAT_MIN) << off_log2) : (r_mask << off_log2);
++}
++
++inline static const uint8_t *hashed(
++	const uint8_t *const in0,
++	uint16_t *const ht,
++	uint_fast32_t h,
++	const uint8_t *r)
++{
++	const uint8_t *q = in0 + ht[h];
++	ht[h] = (uint16_t)(r - in0);
++	return q;
++}
++
++inline static const uint8_t *repeat_start(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const nr0,
++	const uint8_t *const in0)
++{
++	for (; r > nr0 && likely(q > in0) && unlikely(q[-1] == r[-1]); --q, --r);
++	return r;
++} /* repeat_start */
++
++int lz4k_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out);
++
++uint8_t *lz4k_out_non_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out);
++
++uint8_t *lz4k_out_r_bytes_left(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out);
++
++uint8_t *lz4k_out_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out);
++
++const uint8_t *lz4k_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end);
++
++#endif /* _LZ4K_ENCODE_PRIVATE_H */
++
+diff --git a/lib/lz4k/lz4k_private.h b/lib/lz4k/lz4k_private.h
+new file mode 100644
+index 000000000000..4f887cf1587d
+--- /dev/null
++++ b/lib/lz4k/lz4k_private.h
+@@ -0,0 +1,269 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2012-2020. All rights reserved.
++ * Description: LZ4K compression algorithm
++ * Author: Aleksei Romanovskii  aleksei.romanovskii@huawei.com
++ * Created: 2020-03-25
++ */
++
++#ifndef _LZ4K_PRIVATE_H
++#define _LZ4K_PRIVATE_H
++
++#if !defined(__KERNEL__)
++
++#include "lz4k.h"
++#include <stdint.h> /* uint*_t */
++#define __STDC_WANT_LIB_EXT1__ 1
++#include <string.h> /* memcpy() */
++
++#define likely(e) __builtin_expect(e, 1)
++#define unlikely(e) __builtin_expect(e, 0)
++
++#else /* __KERNEL__ */
++
++#include <linux/lz4k.h>
++#define __STDC_WANT_LIB_EXT1__ 1
++#include <linux/string.h> /* memcpy() */
++#include <linux/types.h> /* uint8_t, int8_t, uint16_t, int16_t,
++uint32_t, int32_t, uint64_t, int64_t */
++#include <linux/stddef.h>
++
++typedef uint64_t uint_fast32_t;
++typedef int64_t int_fast32_t;
++
++#endif /* __KERNEL__ */
++
++#if defined(__GNUC__) && (__GNUC__>=4)
++#define LZ4K_WITH_GCC_INTRINSICS
++#endif
++
++#if !defined(__GNUC__)
++#define __builtin_expect(e, v) (e)
++#endif /* defined(__GNUC__) */
++
++enum {
++	BYTE_BITS = 8,
++	BYTE_BITS_LOG2 = 3,
++	BYTE_MAX = 255U,
++	REPEAT_MIN = 4,
++	TAG_BYTES_MAX = 3,
++	TAG_BITS_MAX  = TAG_BYTES_MAX * 8,
++	BLOCK_4KB_LOG2  = 12,
++	BLOCK_8KB_LOG2  = 13,
++	BLOCK_16KB_LOG2 = 14,
++	BLOCK_32KB_LOG2 = 15,
++	BLOCK_64KB_LOG2 = 16
++};
++
++inline static uint32_t mask(uint_fast32_t log2)
++{
++	return (1U << log2) - 1U;
++}
++
++inline static uint64_t mask64(uint_fast32_t log2)
++{
++	return (1ULL << log2) - 1ULL;
++}
++
++#if defined LZ4K_WITH_GCC_INTRINSICS
++inline static int most_significant_bit_of(uint64_t u)
++{
++	return (int)(__builtin_expect((u) == 0, false) ?
++		     -1 : (int)(31 ^ (uint32_t)__builtin_clz((unsigned)(u))));
++}
++#else /* #!defined LZ4K_WITH_GCC_INTRINSICS */
++#error undefined most_significant_bit_of(unsigned u)
++#endif /* #if defined LZ4K_WITH_GCC_INTRINSICS */
++
++inline static uint64_t round_up_to_log2(uint64_t u, uint8_t log2)
++{
++	return (uint64_t)((u + mask64(log2)) & ~mask64(log2));
++} /* round_up_to_log2 */
++
++inline static uint64_t round_up_to_power_of2(uint64_t u)
++{
++	const int_fast32_t msb = most_significant_bit_of(u);
++	return round_up_to_log2(u, (uint8_t)msb);
++} /* round_up_to_power_of2 */
++
++inline static void m_copy(void *dst, const void *src, size_t total)
++{
++#if defined(__STDC_LIB_EXT1__)
++	(void)memcpy_s(dst, total, src, (total * 2) >> 1); /* *2 >> 1 to avoid bot errors */
++#else
++	(void)__builtin_memcpy(dst, src, total);
++#endif
++}
++
++inline static void m_set(void *dst, uint8_t value, size_t total)
++{
++#if defined(__STDC_LIB_EXT1__)
++	(void)memset_s(dst, total, value, (total * 2) >> 1); /* *2 >> 1 to avoid bot errors */
++#else
++	(void)__builtin_memset(dst, value, total);
++#endif
++}
++
++inline static uint32_t read4_at(const void *p)
++{
++	uint32_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static uint64_t read8_at(const void *p)
++{
++	uint64_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static bool equal4(const uint8_t *const q, const uint8_t *const r)
++{
++	return read4_at(q) == read4_at(r);
++}
++
++inline static bool equal3(const uint8_t *const q, const uint8_t *const r)
++{
++	return (read4_at(q) << BYTE_BITS) == (read4_at(r) << BYTE_BITS);
++}
++
++inline static uint_fast32_t hash24v(const uint64_t r, uint32_t shift)
++{
++	const uint32_t m = 3266489917U;
++	return (((uint32_t)r << BYTE_BITS) * m) >> (32 - shift);
++}
++
++inline static uint_fast32_t hash24(const uint8_t *r, uint32_t shift)
++{
++	return hash24v(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash32v_2(const uint64_t r, uint32_t shift)
++{
++	const uint32_t m = 3266489917U;
++	return ((uint32_t)r * m) >> (32 - shift);
++}
++
++inline static uint_fast32_t hash32_2(const uint8_t *r, uint32_t shift)
++{
++	return hash32v_2(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash32v(const uint64_t r, uint32_t shift)
++{
++	const uint32_t m = 2654435761U;
++	return ((uint32_t)r * m) >> (32 - shift);
++}
++
++inline static uint_fast32_t hash32(const uint8_t *r, uint32_t shift)
++{
++	return hash32v(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_5b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 889523592379ULL;
++	return (uint32_t)(((r << 24) * m) >> (64 - shift));
++}
++
++inline static uint_fast32_t hash64_5b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_5b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_6b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 227718039650203ULL;
++	return (uint32_t)(((r << 16) * m) >> (64 - shift));
++}
++
++inline static uint_fast32_t hash64_6b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_6b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_7b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 58295818150454627ULL;
++	return (uint32_t)(((r << 8) * m) >> (64 - shift));
++}
++
++inline static uint_fast32_t hash64_7b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_7b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_8b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 2870177450012600261ULL;
++	return (uint32_t)((r * m) >> (64 - shift));
++}
++
++inline static uint_fast32_t hash64_8b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_8b(read8_at(r), shift);
++}
++
++inline static void while_lt_copy_x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += copy_min, src += copy_min)
++		m_copy(dst, src, copy_min);
++}
++
++inline static void copy_x_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	while (dst + copy_min < dst_end)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++}
++
++inline static void copy_x_while_total(
++	uint8_t *dst,
++	const uint8_t *src,
++	size_t total,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	for (; total > copy_min; total-= copy_min)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++} /* copy_x_while_total */
++
++inline static void copy_2x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	m_copy(dst + copy_min, src + copy_min, copy_min);
++}
++
++inline static void copy_2x_as_x2_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	copy_2x(dst, src, copy_min);
++	while (dst + (copy_min << 1) < dst_end)
++		copy_2x(dst += (copy_min << 1), src += (copy_min << 1), copy_min);
++}
++
++inline static void while_lt_copy_2x_as_x2(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += (copy_min << 1), src += (copy_min << 1))
++		copy_2x(dst, src, copy_min);
++}
++
++#endif /* _LZ4K_PRIVATE_H */
+diff --git a/lib/lz4kd/Makefile b/lib/lz4kd/Makefile
+new file mode 100644
+index 000000000000..485e0d9220f4
+--- /dev/null
++++ b/lib/lz4kd/Makefile
+@@ -0,0 +1,3 @@
++ccflags-y += -DLZ4K_DELTA -O3
++obj-$(CONFIG_LZ4KD_COMPRESS) += lz4kd_encode.o lz4kd_encode_delta.o
++obj-$(CONFIG_LZ4KD_DECOMPRESS) += lz4kd_decode.o lz4kd_decode_delta.o
+diff --git a/lib/lz4kd/lz4kd_decode.c b/lib/lz4kd/lz4kd_decode.c
+new file mode 100644
+index 000000000000..e3829eaa6049
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_decode.c
+@@ -0,0 +1,243 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#if !defined(__KERNEL__)
++#include "lz4kd.h"
++#else
++#include <linux/lz4kd.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4kd_private.h" /* types, etc */
++
++static const uint8_t *get_size(
++	uint_fast32_t *size,
++	const uint8_t *in_at,
++	const uint8_t *const in_end)
++{
++	uint_fast32_t u;
++	do {
++		if (unlikely(in_at >= in_end))
++			return NULL;
++		*size += (u = *(const uint8_t*)in_at);
++		++in_at;
++	} while (BYTE_MAX == u);
++	return in_at;
++}
++
++static int end_of_block(
++	const uint_fast32_t nr_bytes_max,
++	const uint_fast32_t r_bytes_max,
++	const uint8_t *const in_at,
++	const uint8_t *const in_end,
++	const uint8_t *const out,
++	const uint8_t *const out_at)
++{
++	if (!nr_bytes_max)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (r_bytes_max != REPEAT_MIN)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (in_at != in_end)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	return (int)(out_at - out);
++}
++
++enum {
++	NR_COPY_MIN = 16,
++	R_COPY_MIN = 16,
++	R_COPY_SAFE = R_COPY_MIN - 1,
++	R_COPY_SAFE_2X = (R_COPY_MIN << 1) - 1
++};
++
++static bool out_non_repeat(
++	const uint8_t **in_at,
++	uint8_t **out_at,
++	uint_fast32_t nr_bytes_max,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	const uint8_t *const in_copy_end = *in_at + nr_bytes_max;
++	uint8_t *const out_copy_end = *out_at + nr_bytes_max;
++	if (likely(nr_bytes_max <= NR_COPY_MIN)) {
++		if (likely(*in_at <= in_end - NR_COPY_MIN &&
++			   *out_at <= out_end - NR_COPY_MIN))
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++		else if (in_copy_end <= in_end && out_copy_end <= out_end)
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		else
++			return false;
++	} else { /* nr_bytes_max>NR_COPY_MIN */
++		if (likely(in_copy_end <= in_end - NR_COPY_MIN &&
++			   out_copy_end <= out_end - NR_COPY_MIN)) {
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++			copy_x_while_lt(*out_at + NR_COPY_MIN,
++					*in_at + NR_COPY_MIN,
++					out_copy_end, NR_COPY_MIN);
++		} else if (in_copy_end <= in_end && out_copy_end <= out_end) {
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		} else { /* in_copy_end > in_end || out_copy_end > out_end */
++			return false;
++		}
++	} /* if (nr_bytes_max <= NR_COPY_MIN) */
++	*in_at = in_copy_end;
++	*out_at = out_copy_end;
++	return true;
++}
++
++static void out_repeat_overlap(
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end)
++{
++	enum {
++		COPY_MIN = R_COPY_MIN >> 1,
++		OFFSET_LIMIT = COPY_MIN >> 1
++	};
++	m_copy(out_at, out_from, COPY_MIN);
++/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
++	out_at += offset;
++	if (offset <= OFFSET_LIMIT)
++		offset <<= 1;
++	do {
++		m_copy(out_at, out_from, COPY_MIN);
++		out_at += offset;
++		if (offset <= OFFSET_LIMIT)
++			offset <<= 1;
++	} while (out_at - out_from < R_COPY_MIN);
++	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
++}
++
++static bool out_repeat_slow(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end,
++	const uint8_t *const out_end)
++{
++	if (offset > 1 && out_copy_end <= out_end - R_COPY_SAFE_2X) {
++		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
++	} else {
++		if (unlikely(out_copy_end > out_end))
++			return false;
++		if (offset == 1) {
++			m_set(out_at, *out_from, r_bytes_max);
++		} else {
++			do
++				*out_at++ = *out_from++;
++			while (out_at < out_copy_end);
++		}
++	}
++	return true;
++}
++
++static int decode(
++	const uint8_t *in_at,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint8_t *const in_end_minus_x = in_end - TAG_BYTES_MAX;
++	uint8_t *out_at = out;
++	while (likely(in_at <= in_end_minus_x)) {
++		const uint_fast32_t utag = read4_at(in_at - 1) >> BYTE_BITS;
++		const uint_fast32_t offset = utag & mask(off_log2);
++		uint_fast32_t nr_bytes_max = utag >> (off_log2 + r_log2),
++			      r_bytes_max = ((utag >> off_log2) & mask(r_log2)) +
++					    REPEAT_MIN;
++		const uint8_t *out_from = 0;
++		uint8_t *out_copy_end = 0;
++		const uint8_t *out_safe_end = 0;
++		in_at += TAG_BYTES_MAX;
++		if (unlikely(nr_bytes_max == mask(nr_log2))) {
++			in_at = get_size(&nr_bytes_max, in_at, in_end);
++			if (unlikely(in_at == NULL))
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		if (!out_non_repeat(&in_at, &out_at, nr_bytes_max, in_end, out_end))
++			return LZ4K_STATUS_FAILED;
++		if (unlikely(r_bytes_max == mask(r_log2) + REPEAT_MIN)) {
++			in_at = get_size(&r_bytes_max, in_at, in_end);
++			if (unlikely(in_at == NULL))
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		out_from = out_at - offset;
++		if (unlikely(out_from < out))
++			return LZ4K_STATUS_FAILED;
++		out_copy_end = out_at + r_bytes_max;
++		out_safe_end = out_end - R_COPY_SAFE_2X;
++		if (likely(offset >= R_COPY_MIN && out_copy_end <= out_safe_end)) {
++			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
++					       R_COPY_MIN);
++		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
++				  out_copy_end <= out_safe_end)) {
++			m_copy(out_at, out_from, R_COPY_MIN);
++			out_at += offset;
++			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
++		} else if (likely(offset > 0)) {
++			if (!out_repeat_slow(r_bytes_max, offset, out_at, out_from,
++			     out_copy_end, out_end))
++				return LZ4K_STATUS_FAILED;
++		} else { /* offset == 0: EOB, last literal */
++			return end_of_block(nr_bytes_max, r_bytes_max, in_at,
++					    in_end, out, out_at);
++		}
++		out_at = out_copy_end;
++	} /* while (likely(in_at <= in_end_minus_x)) */
++	return in_at == in_end ? (int)(out_at - out) : LZ4K_STATUS_FAILED;
++}
++
++static int decode_pattern_4kb(
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const out_end)
++{
++	const uint64_t pattern = *(const uint64_t*)in;
++	uint64_t *o64 = (uint64_t*)out;
++	const uint64_t *const o64_end = (const uint64_t*)out_end - 1;
++	for (; o64 <= o64_end; ++o64)
++	  *o64 = pattern;
++	return (uint8_t*)o64 == out_end ? (int)(out_end - out) : LZ4K_STATUS_FAILED;
++}
++
++static int decode_4kb(
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	return decode(in, out, in_end, out_end, NR_4KB_LOG2, BLOCK_4KB_LOG2);
++}
++
++int lz4kd_decode(
++	const void *in,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max)
++{
++	/* ++use volatile pointers to prevent compiler optimizations */
++	const uint8_t *volatile in_end = (const uint8_t*)in + in_max;
++	const uint8_t *volatile out_end = (uint8_t*)out + min_u64(out_max, 1 << BLOCK_4KB_LOG2);
++	if (unlikely(in == NULL || out == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in_max <= 1 + TAG_BYTES_MAX || out_max <= 0))
++		return LZ4K_STATUS_FAILED;
++	/* invalid buffer size or pointer overflow */
++	if (unlikely((const uint8_t*)in >= in_end || (uint8_t*)out >= out_end))
++		return LZ4K_STATUS_FAILED;
++	/* -- */
++	if (unlikely(in_max == PATTERN_BYTES_MAX))
++		return decode_pattern_4kb((const uint8_t*)in, (uint8_t*)out,
++				out_end);
++	return decode_4kb((const uint8_t*)in + 1, (uint8_t*)out, in_end, out_end);
++}
++EXPORT_SYMBOL(lz4kd_decode);
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K decoder");
+diff --git a/lib/lz4kd/lz4kd_decode_delta.c b/lib/lz4kd/lz4kd_decode_delta.c
+new file mode 100644
+index 000000000000..216a5a506657
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_decode_delta.c
+@@ -0,0 +1,225 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++*/
++
++#if !defined(__KERNEL__)
++#include "lz4kd.h"
++#else
++#include <linux/lz4kd.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4kd_private.h" /* types, etc */
++
++static const uint8_t *get_size(
++	uint_fast32_t *size,
++	const uint8_t *in_at,
++	const uint8_t *const in_end)
++{
++	uint_fast32_t u;
++	do {
++		if (unlikely(in_at >= in_end))
++			return NULL;
++		*size += (u = *(const uint8_t*)in_at);
++		++in_at;
++	} while (BYTE_MAX == u);
++	return in_at;
++}
++
++static int end_of_block(
++	const uint_fast32_t nr_bytes_max,
++	const uint_fast32_t r_bytes_max,
++	const uint8_t *const in_at,
++	const uint8_t *const in_end,
++	const uint8_t *const out,
++	const uint8_t *const out_at)
++{
++	if (!nr_bytes_max)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (r_bytes_max != REPEAT_MIN)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (in_at != in_end)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	return (int)(out_at - out);
++}
++
++enum {
++	NR_COPY_MIN = 16,
++	R_COPY_MIN = 16,
++	R_COPY_SAFE = R_COPY_MIN - 1,
++	R_COPY_SAFE_2X = (R_COPY_MIN << 1) - 1
++};
++
++static bool out_non_repeat(
++	const uint8_t **in_at,
++	uint8_t **out_at,
++	uint_fast32_t nr_bytes_max,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	const uint8_t *const in_copy_end = *in_at + nr_bytes_max;
++	uint8_t *const out_copy_end = *out_at + nr_bytes_max;
++	if (likely(nr_bytes_max <= NR_COPY_MIN)) {
++		if (likely(*in_at <= in_end - NR_COPY_MIN &&
++			   *out_at <= out_end - NR_COPY_MIN))
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++		else if (in_copy_end <= in_end && out_copy_end <= out_end)
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		else
++			return false;
++	} else { /* nr_bytes_max>NR_COPY_MIN */
++		if (likely(in_copy_end <= in_end - NR_COPY_MIN &&
++			   out_copy_end <= out_end - NR_COPY_MIN)) {
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++			copy_x_while_lt(*out_at + NR_COPY_MIN,
++					*in_at + NR_COPY_MIN,
++					out_copy_end, NR_COPY_MIN);
++		} else if (in_copy_end <= in_end && out_copy_end <= out_end) {
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		} else { /* in_copy_end > in_end || out_copy_end > out_end */
++			return false;
++		}
++	} /* if (nr_bytes_max <= NR_COPY_MIN) */
++	*in_at = in_copy_end;
++	*out_at = out_copy_end;
++	return true;
++}
++
++static void out_repeat_overlap(
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end)
++{
++	enum {
++		COPY_MIN = R_COPY_MIN >> 1,
++		OFFSET_LIMIT = COPY_MIN >> 1
++	};
++/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
++	m_copy(out_at, out_from, COPY_MIN);
++	out_at += offset;
++	if (offset <= OFFSET_LIMIT)
++		offset <<= 1;
++	do {
++		m_copy(out_at, out_from, COPY_MIN);
++		out_at += offset;
++		if (offset <= OFFSET_LIMIT)
++			offset <<= 1;
++	} while (out_at - out_from < R_COPY_MIN);
++	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
++}
++
++static bool out_repeat_slow(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end,
++	const uint8_t *const out_end)
++{
++	if (offset > 1 && out_copy_end <= out_end - R_COPY_SAFE_2X) {
++		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
++	} else {
++		if (unlikely(out_copy_end > out_end))
++			return false;
++		if (offset == 1) {
++			m_set(out_at, *out_from, r_bytes_max);
++		} else {
++			do
++				*out_at++ = *out_from++;
++			while (out_at < out_copy_end);
++		}
++	}
++	return true;
++}
++
++static int decode_any(
++	const uint8_t *in_at,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint8_t *const in_end_minus_x = in_end - TAG_BYTES_MAX;
++	uint8_t *out_at = out;
++	while (likely(in_at <= in_end_minus_x)) {
++		const uint_fast32_t utag = read4_at(in_at - 1) >> BYTE_BITS;
++		const uint_fast32_t offset = utag & mask(off_log2);
++		uint_fast32_t nr_bytes_max = utag >> (off_log2 + r_log2),
++			      r_bytes_max = ((utag >> off_log2) & mask(r_log2)) +
++					    REPEAT_MIN;
++		const uint8_t *out_from = 0;
++		uint8_t *out_copy_end = 0;
++		in_at += TAG_BYTES_MAX;
++		if (unlikely(nr_bytes_max == mask(nr_log2))) {
++			in_at = get_size(&nr_bytes_max, in_at, in_end);
++			if (in_at == NULL)
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		if (!out_non_repeat(&in_at, &out_at, nr_bytes_max, in_end, out_end))
++			return LZ4K_STATUS_FAILED;
++		if (unlikely(r_bytes_max == mask(r_log2) + REPEAT_MIN)) {
++			in_at = get_size(&r_bytes_max, in_at, in_end);
++			if (in_at == NULL)
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		out_from = out_at - offset;
++		if (unlikely(out_from < out0))
++			return LZ4K_STATUS_FAILED;
++		out_copy_end = out_at + r_bytes_max;
++		if (likely(offset >= R_COPY_MIN &&
++			   out_copy_end <= out_end - R_COPY_SAFE_2X)) {
++			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
++					       R_COPY_MIN);
++		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
++				  out_copy_end <= out_end - R_COPY_SAFE_2X)) {
++			m_copy(out_at, out_from, R_COPY_MIN);
++			out_at += offset;
++			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
++			/* faster than 2x */
++		} else if (likely(offset > 0)) {
++			if (!out_repeat_slow(r_bytes_max, offset, out_at, out_from,
++			     out_copy_end, out_end))
++				return LZ4K_STATUS_FAILED;
++		} else { /* offset == 0: EOB, last literal */
++			return end_of_block(nr_bytes_max, r_bytes_max, in_at,
++					    in_end, out, out_at);
++		}
++		out_at = out_copy_end;
++	} /* while (likely(in_at <= in_end_minus_x)) */
++	return in_at == in_end ? (int)(out_at - out) : LZ4K_STATUS_FAILED;
++}
++
++static int decode_8kb(
++	const uint8_t *const in,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	return decode_any(in, out0, out, in_end, out_end, NR_8KB_LOG2, BLOCK_8KB_LOG2);
++}
++
++int lz4kd_decode_delta(
++	const void *in,
++	const void *const out0,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max)
++{
++	if (unlikely(in == NULL || out0 == NULL || out == NULL || out0 > out))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in_max <= 1 + TAG_BYTES_MAX || out_max <= 0))
++		return LZ4K_STATUS_FAILED;
++	/* invalid buffer size or pointer overflow */
++	return decode_8kb((const uint8_t*)in + 1, (const uint8_t*)out0,
++			 (uint8_t*)out, (const uint8_t*)in + in_max, (uint8_t*)out + out_max);
++}
++EXPORT_SYMBOL(lz4kd_decode_delta);
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K decoder");
+diff --git a/lib/lz4kd/lz4kd_encode.c b/lib/lz4kd/lz4kd_encode.c
+new file mode 100644
+index 000000000000..37ca9243ef04
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_encode.c
+@@ -0,0 +1,418 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#if !defined(__KERNEL__)
++#include "lz4kd.h"
++#else
++#include <linux/lz4kd.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4kd_private.h"
++#include "lz4kd_encode_private.h"
++
++enum {
++	HT_LOG2 = 12, /* ==11 #3 max drop in CR */
++	STEP_LOG2 = 5 /* ==3 #2 avg drop in CR */
++};
++
++static unsigned encode_state_bytes_min(void)
++{
++	enum {
++		BYTES_LOG2 = HT_LOG2 + 1
++	};
++	const unsigned bytes_total = (1U << BYTES_LOG2);
++	return bytes_total;
++}
++
++#if !defined(LZ4K_DELTA) && !defined(LZ4K_MAX_CR)
++
++unsigned lz4kd_encode_state_bytes_min(void)
++{
++	return encode_state_bytes_min();
++}
++EXPORT_SYMBOL(lz4kd_encode_state_bytes_min);
++
++#endif /* !defined(LZ4K_DELTA) && !defined(LZ4K_MAX_CR) */
++
++/* minimum encoded size for non-compressible data */
++inline static uint_fast32_t encoded_bytes_min(
++	uint_fast32_t nr_log2,
++	uint_fast32_t in_max)
++{
++	return in_max < mask(nr_log2) ?
++		TAG_BYTES_MAX + in_max :
++		TAG_BYTES_MAX + size_bytes_count(in_max - mask(nr_log2)) + in_max;
++}
++
++inline static void  update_utag(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t *utag,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	*utag |= likely(r_bytes_max - REPEAT_MIN < r_mask) ?
++		 ((r_bytes_max - REPEAT_MIN) << off_log2) : (r_mask << off_log2);
++}
++
++inline static uint8_t *out_size_bytes(uint8_t *out_at, uint_fast32_t u)
++{
++	for (; u >= BYTE_MAX; *out_at++ = (uint8_t)BYTE_MAX, u -= BYTE_MAX);
++	*out_at++ = (uint8_t)u;
++	return out_at;
++}
++
++inline static uint8_t *out_utag_then_bytes_left(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	uint_fast32_t bytes_left)
++{
++	m_copy(out_at, &utag, TAG_BYTES_MAX);
++	return out_size_bytes(out_at + TAG_BYTES_MAX, bytes_left);
++}
++
++static int out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t nr_mask = mask(nr_log2);
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint_fast32_t nr_bytes_now = u_32(in_end - nr0);
++	if (encoded_bytes_min(nr_log2, nr_bytes_now) > u_32(out_end - out_at))
++		return LZ4K_STATUS_INCOMPRESSIBLE;
++	if (nr_bytes_now < nr_mask) {
++		/* caller guarantees at least one nr-byte */
++		uint_fast32_t utag = (nr_bytes_now << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_now>=nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_now - nr_mask;
++		uint_fast32_t utag = (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_now<nr_mask) */
++	m_copy(out_at, nr0, nr_bytes_now);
++	return (int)(out_at + nr_bytes_now - out);
++}
++
++inline static int out_tail2(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const r,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	return r == in_end ? (int)(out_at - out) :
++		out_tail(out_at, out_end, out, r, in_end,
++			 nr_log2, off_log2);
++}
++
++int lz4kd_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	return out_tail(out_at, out_end, out, nr0, in_end,
++			nr_log2, off_log2);
++}
++
++static uint8_t *out_non_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t nr_bytes_max = u_32(r - nr0);
++	const uint_fast32_t nr_mask = mask(nr_log2),
++		r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	if (likely(nr_bytes_max < nr_mask)) {
++		utag |= (nr_bytes_max << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_max >= nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_max - nr_mask;
++		utag |= (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_max<nr_mask) */
++	copy_x_while_total(out_at, nr0, nr_bytes_max, NR_COPY_MIN);
++	out_at += nr_bytes_max;
++	return out_at;
++}
++
++inline static uint8_t *out_r_bytes_left(
++	uint8_t *out_at,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	return likely(r_bytes_max - REPEAT_MIN < r_mask) ?
++		out_at : out_size_bytes(out_at, r_bytes_max - REPEAT_MIN - r_mask);
++}
++
++static uint8_t *out_repeat(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	if (likely(r_bytes_max - REPEAT_MIN < r_mask)) {
++		utag |= ((r_bytes_max - REPEAT_MIN) << off_log2);
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else {
++		uint_fast32_t bytes_left = r_bytes_max - REPEAT_MIN - r_mask;
++		utag |= (r_mask << off_log2);
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	}
++	return out_at; /* SUCCESS: continue compression */
++}
++
++uint8_t *lz4kd_out_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out)
++{
++	return out_repeat(out_at, utag, r_bytes_max, nr_log2, off_log2);
++}
++
++inline static uint8_t *out_tuple(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	update_utag(r_bytes_max, &utag, nr_log2, off_log2);
++	out_at = out_non_repeat(out_at, out_end, utag, nr0, r, nr_log2, off_log2);
++	return out_r_bytes_left(out_at, r_bytes_max, nr_log2, off_log2);
++}
++
++uint8_t *lz4kd_out_tuple(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	return out_tuple(out_at, out_end, utag, nr0, r, r_bytes_max,
++				nr_log2, off_log2);
++}
++
++static const uint8_t *repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end)
++{
++	q += REPEAT_MIN;
++	r += REPEAT_MIN;
++	/* caller guarantees r+12<=in_end */
++	do {
++		const uint64_t x = read8_at(q) ^ read8_at(r);
++		if (x) {
++			const uint16_t ctz = (uint16_t)__builtin_ctzl(x);
++			return r + (ctz >> BYTE_BITS_LOG2);
++		}
++		/* some bytes differ: count of trailing 0-bits/bytes */
++		q += sizeof(uint64_t);
++		r += sizeof(uint64_t);
++	} while (likely(r <= in_end_safe)); /* once, at input block end */
++	while (r < in_end) {
++		if (*q != *r) return r;
++		++q;
++		++r;
++	}
++	return r;
++}
++
++const uint8_t *lz4kd_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end)
++{
++	return repeat_end(q, r, in_end_safe, in_end);
++}
++
++/* CR increase order: +STEP, have OFFSETS, use _5b(most impact) */
++/* *_6b to compete with LZ4 */
++inline static uint_fast32_t hash(const uint8_t *r)
++{
++	return hash64_5b(r, HT_LOG2);
++}
++
++/*
++ * Proof that 'r' increments are safe-NO pointer overflows are possible:
++ *
++ * While using STEP_LOG2=5, step_start=1<<STEP_LOG2 == 32 we increment s
++ * 32 times by 1, 32 times by 2, 32 times by 3, and so on:
++ * 32*1+32*2+32*3+...+32*31 == 32*SUM(1..31) == 32*((1+31)*15+16).
++ * So, we can safely increment s by at most 31 for input block size <=
++ * 1<<13 < 15872.
++ *
++ * More precisely, STEP_LIMIT == x for any input block  calculated as follows:
++ * 1<<off_log2 >= (1<<STEP_LOG2)*((x+1)(x-1)/2+x/2) ==>
++ * 1<<(off_log2-STEP_LOG2+1) >= x^2+x-1 ==>
++ * x^2+x-1-1<<(off_log2-STEP_LOG2+1) == 0, which is solved by standard
++ * method.
++ * To avoid overhead here conservative approximate value of x is calculated
++ * as average of two nearest square roots, see STEP_LIMIT above.
++ */
++
++static int encode_any(
++	uint16_t *const ht,
++	const uint8_t *const in0,
++	const uint8_t *const in_end,
++	uint8_t *const out,
++	uint8_t *const out_end)
++{
++	enum {
++		NR_LOG2 = NR_4KB_LOG2,
++		OFF_LOG2 = BLOCK_4KB_LOG2
++	};
++	const uint8_t *const in_end_safe = in_end - NR_COPY_MIN;
++	const uint8_t *r = in0;
++	const uint8_t *nr0 = r++;
++	uint8_t *out_at = out + 1; /* +1 for header */
++	for (; ; nr0 = r) {
++		const uint8_t *q = 0;
++		uint_fast32_t step = 1 << STEP_LOG2;
++		uint_fast32_t utag = 0;
++		const uint8_t *r_end = 0;
++		uint_fast32_t r_bytes_max = 0;
++		while (true) {
++			if (equal4(q = hashed(in0, ht, hash(r), r), r))
++				break;
++			++r;
++			if (equal4(q = hashed(in0, ht, hash(r), r), r))
++				break;
++			if (unlikely((r += (++step >> STEP_LOG2)) > in_end_safe))
++				return out_tail(out_at, out_end, out, nr0, in_end,
++						NR_LOG2, OFF_LOG2);
++		}
++		utag = u_32(r - q);
++		r_end = repeat_end(q, r, in_end_safe, in_end);
++		r_bytes_max = u_32(r_end - r);
++		if (unlikely(nr0 == r))
++			out_at = out_repeat(out_at, utag, r_bytes_max,
++					    NR_LOG2, OFF_LOG2);
++		else
++			out_at = out_tuple(out_at, out_end, utag, nr0, r, r_bytes_max,
++					    NR_LOG2, OFF_LOG2);
++		if (unlikely((r += r_bytes_max) > in_end_safe))
++			return out_tail2(out_at, out_end, out, r, in_end,
++					 NR_LOG2, OFF_LOG2);
++		ht[hash(r - 1)] = (uint16_t)(r - 1 - in0);
++	}
++}
++
++/* not static for inlining optimization */
++int lz4kd_encode_fast(
++	void *const state,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max)
++{
++	return encode_any((uint16_t*)state, in, in + in_max, out, out + out_max);
++}
++
++int lz4kd_encode(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit)
++{
++	const uint64_t io_min = min_u64(in_max, out_max);
++	const uint64_t gain_max = max_u64(GAIN_BYTES_MAX, (io_min >> GAIN_BYTES_LOG2));
++	/* ++use volatile pointers to prevent compiler optimizations */
++	const uint8_t *volatile in_end = (const uint8_t*)in + in_max;
++	const uint8_t *volatile out_end = (uint8_t*)out + out_max;
++	const void *volatile state_end =
++		(uint8_t*)state + encode_state_bytes_min();
++	if (unlikely(state == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in == NULL || out == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(out_max <= gain_max))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely((const uint8_t*)in >= in_end || (uint8_t*)out >= out_end))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(state >= state_end))
++		return LZ4K_STATUS_FAILED; /* pointer overflow */
++	if (in_max > (1 << BLOCK_4KB_LOG2))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!out_limit || out_limit > io_min))
++		out_limit = (unsigned)io_min;
++	m_set(state, 0, encode_state_bytes_min());
++	*((uint8_t*)out) = 0; /* lz4kd header */
++	if (unlikely(nr_encoded_bytes_max(in_max, NR_4KB_LOG2) > out_max))
++		return 0;
++	return lz4kd_encode_fast(state, (const uint8_t*)in, (uint8_t*)out,
++			in_max, out_limit);
++}
++EXPORT_SYMBOL(lz4kd_encode);
++
++/* maximum encoded size for repeat and non-repeat data if "fast" encoder is used */
++uint_fast32_t lz4kd_encoded_bytes_max(
++	uint_fast32_t nr_max,
++	uint_fast32_t r_max,
++	uint_fast32_t nr_log2,
++	uint_fast32_t off_log2)
++{
++	uint_fast32_t r = 1 + TAG_BYTES_MAX +
++		(uint32_t)round_up_to_log2(nr_max, NR_COPY_LOG2);
++	uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	if (nr_max >= mask(nr_log2))
++		r += size_bytes_count(nr_max - mask(nr_log2));
++	if (r_max >= mask(r_log2)) {
++		r_max -= mask(r_log2);
++		r += (uint_fast32_t)max_u64(size_bytes_count(r_max),
++					r_max - r_max / REPEAT_MIN); /* worst case: one tag for each REPEAT_MIN */
++	}
++	return r;
++}
++EXPORT_SYMBOL(lz4kd_encoded_bytes_max);
++
++const char *lz4kd_version(void)
++{
++	static const char *version = "2022.03.20";
++	return version;
++}
++EXPORT_SYMBOL(lz4kd_version);
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K encoder");
+diff --git a/lib/lz4kd/lz4kd_encode_delta.c b/lib/lz4kd/lz4kd_encode_delta.c
+new file mode 100644
+index 000000000000..9fce71790040
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_encode_delta.c
+@@ -0,0 +1,259 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#if !defined(__KERNEL__)
++#include "lz4kd.h"
++#else
++#include <linux/lz4kd.h>
++#include <linux/module.h>
++#endif
++
++#include "lz4kd_private.h"
++#include "lz4kd_encode_private.h"
++
++enum {
++	HT_LOG2 = 13,
++	OFF_LOG2 = 13 /* 13 for 8KB */
++};
++
++static unsigned ht_bytes_max(void)
++{
++	return (1 << HT_LOG2) * sizeof(uint16_t);
++}
++
++static unsigned encode_state_bytes_min(void)
++{
++	return ((1 << HT_LOG2) + (1 << OFF_LOG2)) * sizeof(uint16_t);
++}
++
++#ifdef LZ4K_DELTA
++
++unsigned lz4kd_encode_state_bytes_min(void)
++{
++	return encode_state_bytes_min();
++}
++EXPORT_SYMBOL(lz4kd_encode_state_bytes_min);
++
++#endif /* LZ4K_DELTA */
++
++inline static uint_fast32_t hashv(const uint64_t v, uint32_t shift)
++{
++	return hash32v(v, shift);
++}
++
++inline static uint_fast32_t hash(const uint8_t *r, uint32_t shift)
++{
++	return hashv(*((const uint64_t*)r), shift);
++}
++
++static void fill_ht_offsets_s(
++	const uint_fast32_t off0,
++	uint16_t *const ht,
++	uint16_t *const past_offset,
++	uint64_t s)
++{
++	static const uint_fast32_t off1 = 1;
++	static const uint_fast32_t off2 = 2;
++	static const uint_fast32_t off3 = 3;
++	uint_fast32_t h0 = hashv(s,                       HT_LOG2);
++	uint_fast32_t h1 = hashv(s >> (off1 * BYTE_BITS), HT_LOG2);
++	uint_fast32_t h2 = hashv(s >> (off2 * BYTE_BITS), HT_LOG2);
++	uint_fast32_t h3 = hashv(s >> (off3 * BYTE_BITS), HT_LOG2);
++	past_offset[off0 + 0] = ht[h0];
++	ht[h0] = (uint16_t)(off0 + 0);
++	past_offset[off0 + off1] = ht[h1];
++	ht[h1] = (uint16_t)(off0 + off1);
++	past_offset[off0 + off2] = ht[h2];
++	ht[h2] = (uint16_t)(off0 + off2);
++	past_offset[off0 + off3] = ht[h3];
++	ht[h3] = (uint16_t)(off0 + off3);
++}
++
++static void update_hash_table(
++	uint16_t *const ht,
++	const uint8_t *const in1,
++	const uint8_t *const in_end)
++{
++	static const uint64_t read_bytes = 8;
++	uint64_t a = 0;
++	const uint8_t *const in0 = in1 - 1;
++	const uint8_t *r = in1;
++	uint16_t *const past_offset = ht + (1 << HT_LOG2);
++	m_set(ht, 0, ht_bytes_max());
++	past_offset[0] = 0; /* stopper in encode_any2() */
++	while (likely(r + read_bytes <= in_end)) {
++		a = read8_at(r);
++		fill_ht_offsets_s((uint16_t)(r - in0), ht, past_offset, a);
++		r += REPEAT_MIN;
++	}
++	for (; likely(r < in_end); ++r) { /* here in_end=start of the ref block */
++		uint_fast32_t off0 = (uint16_t)(r - in0);
++		uint_fast32_t h = hash(r, HT_LOG2);
++		past_offset[off0] = ht[h];
++		ht[h] = (uint16_t)(off0);
++	}
++}
++
++static void hash_repeat_tail(
++	uint16_t *const ht,
++	uint16_t *const past_offset,
++	const uint8_t *const in0,
++	const uint8_t *const r)
++{
++	const uint8_t *s = r - 1 - 1 - 1;
++	uint_fast32_t h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++	++s;
++	h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++	++s;
++	h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++}
++
++enum {
++	STEP_LOG2 = 5, /* increase for better CR */
++	Q_MAX = 4, /* 2 for "dump" benchmark: increase for better CR */
++	MATCH_MAX = 160
++};
++
++static int encode_any2(
++	uint16_t *const ht,
++	const uint8_t *const in1,
++	const uint8_t *const in,
++	const uint8_t *const in_end,
++	uint8_t *const out,
++	uint8_t *const out_end, /* ==out_limit for !check_out */
++	const uint_fast32_t nr_log2,
++	const bool check_out)
++{
++	uint8_t *out_at = out + 1; /* +1 for header */
++	const uint8_t *const in_end_safe = in_end - NR_COPY_MIN;
++	const uint8_t *const in0 = in1 - 1;
++	const uint8_t *r = in;
++	const uint8_t *nr0 = in;
++	uint_fast32_t r_bytes_max = 0;
++	uint16_t *const past_offset = ht + (1 << HT_LOG2);
++	update_hash_table(ht, in1, in1 + (in - in1));
++	while (true) {
++		uint_fast32_t off0 = 0;
++		uint_fast32_t utag = 0;
++		const uint8_t *q = 0;
++		const uint8_t *r_end = 0;
++		const uint8_t *s = r;
++		uint_fast32_t step = 1 << STEP_LOG2;
++		while (true) {
++			uint64_t sv = read8_at(s);
++			uint_fast32_t h = hashv(sv, HT_LOG2);
++			off0 = past_offset[s - in0] = ht[h];
++			ht[h] = (uint16_t)(s - in0);
++			for (; off0 && !equal4pv((q = in0 + off0), sv); off0 = past_offset[off0]);
++			if (off0 != 0)
++				break; /* repeat found */
++			if (unlikely((s += (++step >> STEP_LOG2)) > in_end_safe))
++				return lz4kd_out_tail(out_at, out_end, out, nr0,
++					 in_end, nr_log2, OFF_LOG2, check_out);
++		} /* for */
++		utag = (uint_fast32_t)(s - q);
++		r_end = lz4kd_repeat_end(q, s, in_end_safe, in_end);
++		r_bytes_max = (uint_fast32_t)(r_end - (r = repeat_start(q, s, nr0, in1)));
++		if (s + r_bytes_max >= in_end) /* see the bottom of while() below */
++			goto REPEAT_DONE; /* match_max(q, s, r_bytes_max + 1) below */
++		step = Q_MAX - 1;
++		while ((off0 = past_offset[off0]) && (q >= in || step > 0)) {
++			const uint8_t *r_start = 0;
++			--step;
++			if (!match_max((q = in0 + off0), s, r_bytes_max + 1))
++				continue;
++			r_end = lz4kd_repeat_end(q, s, in_end_safe, in_end);
++			r_start = repeat_start(q, s, nr0, in1);
++			if (r_bytes_max > (uint_fast32_t)(r_end - r_start))
++				continue;
++			r_bytes_max = (uint_fast32_t)(r_end - r_start);
++			r = r_start;
++			utag = (uint_fast32_t)(s - q);
++			if (s + r_bytes_max >= in_end ||
++			    (q < in && r_bytes_max >= MATCH_MAX))
++				goto REPEAT_DONE;
++		}
++REPEAT_DONE:
++		out_at = lz4kd_out_tuple(out_at, out_end, utag, nr0, r,
++				r_bytes_max, nr_log2, OFF_LOG2, check_out);
++		if (unlikely(check_out && out_at == NULL))
++			return LZ4K_STATUS_WRITE_ERROR;
++		if (unlikely((r += r_bytes_max) > in_end_safe))
++			return r == in_end ? (int)(out_at - out) :
++				lz4kd_out_tail(out_at, out_end, out, r, in_end,
++					nr_log2, OFF_LOG2, check_out);
++		hash_repeat_tail(ht, past_offset, in0, r);
++		nr0 = r;
++	} /* for */
++}
++
++static int encode_delta_fast(
++	uint16_t *const ht,
++	const uint8_t *const in0,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t nr_log2)
++{
++	return encode_any2(ht, in0, in, in + in_max, out, out + out_max,
++			 nr_log2, false); /* !check_out */
++}
++
++int lz4kd_encode_delta_slow(
++	uint16_t *const ht,
++	const uint8_t *const in0,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max,
++	const uint_fast32_t nr_log2)
++{
++	return encode_any2(ht, in0, in, in + in_max, out, out + out_max,
++			 nr_log2, true); /* check_out */
++}
++
++inline static uint64_t u64_diff(const void *a, const void *b)
++{
++	return (uint64_t)((const uint8_t*)a - (const uint8_t*)b);
++}
++
++int lz4kd_encode_delta(
++	void *const state,
++	const void *const in0,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit)
++{
++	const unsigned io_min = in_max < out_max ? in_max : out_max;
++	if (unlikely(state == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in0 == NULL || in == NULL || out == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in0 >= in))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(u64_diff(in, in0) + in_max > (1U << BLOCK_8KB_LOG2)))
++		return LZ4K_STATUS_FAILED;
++	if (!out_limit || out_limit > io_min)
++		out_limit = io_min;
++	*((uint8_t*)out) = 0; /* header */
++	return unlikely(nr_encoded_bytes_max(in_max, NR_8KB_LOG2) > out_max) ?
++		lz4kd_encode_delta_slow((uint16_t*)state, (const uint8_t*)in0, (const uint8_t*)in,
++			(uint8_t*)out, in_max, out_max, NR_8KB_LOG2) :
++		encode_delta_fast((uint16_t*)state, (const uint8_t*)in0, (const uint8_t*)in,
++			(uint8_t*)out, in_max, out_limit, NR_8KB_LOG2);
++}
++EXPORT_SYMBOL(lz4kd_encode_delta);
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4K encoder delta");
+diff --git a/lib/lz4kd/lz4kd_encode_private.h b/lib/lz4kd/lz4kd_encode_private.h
+new file mode 100644
+index 000000000000..becb1beeb9d0
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_encode_private.h
+@@ -0,0 +1,135 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_ENCODE_PRIVATE_H
++#define _LZ4KD_ENCODE_PRIVATE_H
++
++#include "lz4kd_private.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++	GAIN_BYTES_LOG2 = 6,
++	GAIN_BYTES_MAX = 1 << GAIN_BYTES_LOG2,
++	NR_COPY_LOG2 = 4,
++	NR_COPY_MIN = 1 << NR_COPY_LOG2
++};
++
++inline static uint32_t u_32(int64_t i)
++{
++	return (uint32_t)i;
++}
++
++/*
++ * Compressed data format (where {} means 0 or more occurrences, [] means
++ * optional)
++ * <24bits tag: (off_log2 rOffset| r_log2 rSize|nr_log2 nrSize)>
++ * {<nrSize byte>}[<nr bytes>]{<rSize byte>}
++ * <rSize byte> and <nrSize byte> sequences are terminated by byte != 255
++ *
++ * <nrSize bytes for whole block>+<1 terminating 0 byte>
++ */
++inline static uint_fast32_t size_bytes_count(uint_fast32_t u)
++{
++	return ((u + BYTE_MAX) >> BYTE_BITS) + 1; /* (u + BYTE_MAX - 1) / BYTE_MAX; */
++}
++
++/* maximum encoded size for non-compressible data if "fast" encoder is used */
++inline static uint_fast32_t nr_encoded_bytes_max(
++	uint_fast32_t nr_max,
++	uint_fast32_t nr_log2)
++{
++	uint_fast32_t r = 1 + TAG_BYTES_MAX + (uint32_t)round_up_to_log2(nr_max, NR_COPY_LOG2);
++	return nr_max < mask(nr_log2) ? r : r + size_bytes_count(nr_max - mask(nr_log2));
++}
++
++/* maximum encoded size for repeat and non-repeat data if "fast" encoder is used */
++uint_fast32_t lz4kd_encoded_bytes_max(
++	uint_fast32_t nr_max,
++	uint_fast32_t r_max,
++	uint_fast32_t nr_log2,
++	uint_fast32_t off_log2);
++
++inline static const uint8_t *hashed(
++	const uint8_t *const in0,
++	uint16_t *const ht,
++	uint_fast32_t h,
++	const uint8_t *r)
++{
++	const uint8_t *q = in0 + ht[h];
++	ht[h] = (uint16_t)(r - in0);
++	return q;
++}
++
++inline static const uint8_t *repeat_start(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const nr0,
++	const uint8_t *const in0)
++{
++	for (; r > nr0 && likely(q > in0) && unlikely(q[-1] == r[-1]); --q, --r);
++	return r;
++}
++
++static inline bool match_max(
++		const uint8_t *q,
++		const uint8_t *s,
++		const uint_fast32_t r_max)
++{
++	return equal4(q + r_max - REPEAT_MIN, s + r_max - REPEAT_MIN) &&
++		equal4(q, s);
++}
++
++int lz4kd_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out);
++
++uint8_t *lz4kd_out_tuple(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out);
++
++uint8_t *lz4kd_out_repeat(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	const bool check_out);
++
++const uint8_t *lz4kd_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end);
++
++int lz4kd_encode_fast(
++	void *const state,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _LZ4KD_ENCODE_PRIVATE_H */
++
+diff --git a/lib/lz4kd/lz4kd_private.h b/lib/lz4kd/lz4kd_private.h
+new file mode 100644
+index 000000000000..63b62f044ba1
+--- /dev/null
++++ b/lib/lz4kd/lz4kd_private.h
+@@ -0,0 +1,304 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_PRIVATE_H
++#define _LZ4KD_PRIVATE_H
++
++#if !defined(__KERNEL__)
++
++/* for userspace only */
++
++#else /* __KERNEL__ */
++
++#include <linux/lz4kd.h>
++#define __STDC_WANT_LIB_EXT1__ 1
++#include <linux/string.h> /* memcpy() */
++#include <linux/types.h> /* uint8_t, int8_t, uint16_t, int16_t,
++uint32_t, int32_t, uint64_t, int64_t */
++#include <linux/stddef.h>
++
++typedef uint64_t uint_fast32_t;
++typedef int64_t int_fast32_t;
++
++#endif /* __KERNEL__ */
++
++#if defined(__GNUC__) && (__GNUC__>=4)
++#define LZ4K_WITH_GCC_INTRINSICS
++#endif
++
++enum {
++	BYTE_BITS = 8UL,
++	WORD_BITS = 32U,
++	DWORD_BITS = 64UL,
++	BYTE_BITS_LOG2 = 3,
++	BYTE_MAX = 255U,
++	REPEAT_MIN = 4,
++	TAG_BYTES_MAX = 3,
++	TAG_BITS_MAX  = TAG_BYTES_MAX * 8,
++	BLOCK_4KB_LOG2  = 12,
++	BLOCK_8KB_LOG2  = 13,
++	NR_8KB_LOG2 = 5, /* for encoded_bytes_max */
++	NR_4KB_LOG2 = 6,
++	PATTERN_BYTES_MAX = 8 /* 1 bytes for header, 8 bytes for pattern */
++};
++
++inline static uint32_t mask(uint_fast32_t log2)
++{
++	return (1U << log2) - 1U;
++}
++
++inline static uint64_t mask64(uint_fast32_t log2)
++{
++	return (1ULL << log2) - 1ULL;
++}
++
++#if defined LZ4K_WITH_GCC_INTRINSICS
++inline static int most_significant_bit_of(uint64_t u)
++{
++	return (int)(__builtin_expect((u) == 0, false) ?
++		     -1 : (int)((WORD_BITS - 1) ^ (uint32_t)__builtin_clz((unsigned)(u))));
++}
++#else /* #!defined LZ4K_WITH_GCC_INTRINSICS */
++#error undefined most_significant_bit_of(unsigned u)
++#endif /* #if defined LZ4K_WITH_GCC_INTRINSICS */
++
++inline static uint64_t max_u64(uint64_t a, uint64_t b)
++{
++	return a > b ? a : b;
++}
++
++inline static uint64_t min_u64(uint64_t a, uint64_t b)
++{
++	return a < b ? a : b;
++}
++
++inline static void m_copy(void *dst, const void *src, size_t total)
++{
++#if defined(__STDC_LIB_EXT1__)
++	(void)memcpy_s(dst, total, src, (total * 2) >> 1); /* *2 >> 1 to avoid bot errors */
++#else
++	(void)__builtin_memcpy(dst, src, total);
++#endif
++}
++
++inline static void m_set(void *dst, uint8_t value, size_t total)
++{
++#if defined(__STDC_LIB_EXT1__)
++	(void)memset_s(dst, total, value, (total * 2) >> 1); /* *2 >> 1 to avoid bot errors */
++#else
++	(void)__builtin_memset(dst, value, total);
++#endif
++}
++
++inline static uint64_t round_down_to_log2(uint64_t u, uint8_t log2)
++{
++	return (uint64_t)(u & ~mask64(log2));
++}
++
++inline static uint64_t round_up_to_log2(uint64_t u, uint8_t log2)
++{
++	return (uint64_t)((u + mask64(log2)) & ~mask64(log2));
++}
++
++inline static uint64_t round_up_to_power_of2(uint64_t u)
++{
++	const int_fast32_t msb = most_significant_bit_of(u);
++	return round_up_to_log2(u, (uint8_t)msb);
++}
++
++inline static void *align_pointer_up_to_log2(const void *p, uint8_t log2)
++{
++	return (void*)round_up_to_log2((uint64_t)p, log2);
++}
++
++inline static uint32_t read3_at(const void *p)
++{
++	uint32_t result = 0;
++	m_copy(&result, p, 1 + 1 + 1);
++	return result;
++}
++
++inline static uint32_t read4_at(const void *p)
++{
++	uint32_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static uint64_t read8_at(const void *p)
++{
++	uint64_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static bool equal3(const uint8_t *const q, const uint8_t *const r)
++{
++	return (read4_at(q) << BYTE_BITS) == (read4_at(r) << BYTE_BITS);
++}
++
++inline static bool equal3pv(const uint8_t *const q, const uint64_t rv)
++{
++	return (read4_at(q) << BYTE_BITS) == ((uint32_t)rv << BYTE_BITS);
++}
++
++inline static bool equal4(const uint8_t *const q, const uint8_t *const r)
++{
++	return read4_at(q) == read4_at(r);
++}
++
++inline static bool equal4pv(const uint8_t *const q, const uint64_t rv)
++{
++	return read4_at(q) == (uint32_t)rv;
++}
++
++inline static bool equal8(const uint8_t *const q, const uint8_t *const r)
++{
++	return read8_at(q) == read8_at(r);
++}
++
++inline static uint_fast32_t hash24v(const uint64_t r, uint32_t shift)
++{
++	const uint32_t hash24_factor = 3266489917U;
++	return (((uint32_t)r << BYTE_BITS) * hash24_factor) >> (WORD_BITS - shift);
++}
++
++inline static uint_fast32_t hash24(const uint8_t *r, uint32_t shift)
++{
++	return hash24v(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash32v_2(const uint64_t r, uint32_t shift)
++{
++	const uint32_t hash32_2_factor = 3266489917U;
++	return ((uint32_t)r * hash32_2_factor) >> (WORD_BITS - shift);
++}
++
++inline static uint_fast32_t hash32_2(const uint8_t *r, uint32_t shift)
++{
++	return hash32v_2(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash32v(const uint64_t r, uint32_t shift)
++{
++	const uint32_t hash32_factor = 2654435761U;
++	return ((uint32_t)r * hash32_factor) >> (WORD_BITS - shift);
++}
++
++inline static uint_fast32_t hash32(const uint8_t *r, uint32_t shift)
++{
++	return hash32v(read4_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_5b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 889523592379ULL;
++	const uint64_t up_shift = 24;
++	return (uint32_t)(((r << up_shift) * m) >> (DWORD_BITS - shift));
++}
++
++inline static uint_fast32_t hash64_5b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_5b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_6b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 227718039650203ULL;
++	const uint64_t up_shift = 16;
++	return (uint32_t)(((r << up_shift) * m) >> (DWORD_BITS - shift));
++}
++
++inline static uint_fast32_t hash64_6b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_6b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_7b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 58295818150454627ULL;
++	const uint64_t up_shift = 8;
++	return (uint32_t)(((r << up_shift) * m) >> (DWORD_BITS - shift));
++}
++
++inline static uint_fast32_t hash64_7b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_7b(read8_at(r), shift);
++}
++
++inline static uint_fast32_t hash64v_8b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 2870177450012600261ULL;
++	return (uint32_t)((r * m) >> (DWORD_BITS - shift));
++}
++
++inline static uint_fast32_t hash64_8b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_8b(read8_at(r), shift);
++}
++
++inline static void while_lt_copy_x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += copy_min, src += copy_min)
++		m_copy(dst, src, copy_min);
++}
++
++inline static void copy_x_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	while (dst + copy_min < dst_end)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++}
++
++inline static void copy_x_while_total(
++	uint8_t *dst,
++	const uint8_t *src,
++	size_t total,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	for (; total > copy_min; total -= copy_min)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++}
++
++inline static void copy_2x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	m_copy(dst + copy_min, src + copy_min, copy_min);
++}
++
++inline static void copy_2x_as_x2_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	copy_2x(dst, src, copy_min);
++	while (dst + (copy_min << 1) < dst_end)
++		copy_2x(dst += (copy_min << 1), src += (copy_min << 1), copy_min);
++}
++
++inline static void while_lt_copy_2x_as_x2(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += (copy_min << 1), src += (copy_min << 1))
++		copy_2x(dst, src, copy_min);
++}
++
++#endif /* _LZ4KD_PRIVATE_H */
